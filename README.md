@@ -16,11 +16,15 @@ the Elite LCD pump screen (including GIFs) and iCUE NEXUS touch shortcuts.
   in your "All devices" colours or their own, with the two cables linked or set separately.
 - **Pump LCD**: images and animated GIFs, or live liquid / CPU / GPU / pump-speed / dashboard / clock / text
   screens, with brightness and rotation.
-- **iCUE NEXUS**: pages of touch buttons that press key combos or media keys, run commands, open URLs, type
+- **iCUE NEXUS**: custom screens with pages of touch buttons that press key combos or media keys, run commands, open URLs, type
   text, switch profiles or change the LCD screen. Also system-info, clock and **now playing** modes: the
   current track from Spotify or any other MPRIS player (browsers, VLC, mpv, ...) with cover art, a progress
   bar and touch controls. Swipe left for the next screen or right for the previous one to cycle through
-  your button pages and the built-in screens. Tap the track info to switch players.
+  your custom and built-in screens. The highlighted dot shows your position in the row. The **›** button
+  moves between pages within the current screen, with the page number shown on the lower left.
+  In the app's NEXUS **Screens** list, use **Add screen** to make a custom screen and **Show** to choose
+  which screens you can swipe to. Select a custom screen to add and edit its pages in **Pages**.
+  Tap the track info to switch players.
   Music players are preferred over videos.
 - **Game stats on the Nexus**: pick up to 6 of FPS, frame time, 1% and 0.1% lows, 99th percentile frame time,
   stutters, GPU temperature / hotspot / memory temperature, GPU load / power / clock, VRAM, CPU temperature and

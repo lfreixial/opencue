@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use image::RgbaImage;
 use opencue_core::config::{
     Action, ChannelCooling, Config, DISCORD_ACTIONS, Effect, FanMode, GameMetric, LcdMode, Lighting, NexusButton,
-    NexusMode, NexusPage, Preset, STRIMER_ATX, STRIMER_GPU, Sensor, format_color, media_dir, parse_color,
+    NexusButtonScreen, NexusMode, NexusPage, NexusScreen, Preset, STRIMER_ATX, STRIMER_GPU, Sensor, format_color,
+    media_dir, parse_color,
 };
 use opencue_core::cooling::curve;
 use opencue_core::gamestats::{self, MangoHudStatus};
@@ -668,25 +669,86 @@ fn sync_game_stats(ui: &AppWindow, chosen: &[GameMetric]) {
     ui.set_overlay_command(ss(format!("{} overlay toggle", daemon_exe().display())));
 }
 
+fn set_nexus_preview_screen(ui: &AppWindow, screen: NexusScreen) {
+    match screen {
+        NexusScreen::Custom(screen) => {
+            ui.set_nexus_screen(screen as i32);
+            ui.set_nexus_page(0);
+            ui.set_nexus_mode(0);
+        }
+        NexusScreen::BuiltIn(mode) => {
+            let index = NexusMode::BUILT_IN_SCREENS.iter().position(|&m| m == mode).unwrap();
+            ui.set_nexus_mode(index as i32 + 1);
+        }
+    }
+    ui.set_nexus_button(0);
+}
+
+fn select_nexus_screen(ui: &AppWindow, screen: NexusScreen) {
+    set_nexus_preview_screen(ui, screen);
+    with_app(|app| {
+        if app.cfg.nexus.is_visible(screen) {
+            if app.cfg.nexus.mode != screen.mode() {
+                app.cfg.nexus.mode = screen.mode();
+                commit(app);
+            }
+            let _ = app.tx.send(Request::ShowNexusScreen(screen));
+        }
+    });
+    sync_nexus(ui);
+}
+
+fn select_nexus_page(ui: &AppWindow, page: usize) {
+    let screen = ui.get_nexus_screen() as usize;
+    with_app(|app| {
+        if app.cfg.nexus.page(screen, page).is_some() {
+            ui.set_nexus_page(page as i32);
+            ui.set_nexus_button(0);
+            if app.cfg.nexus.is_visible(NexusScreen::Custom(screen)) {
+                let _ = app.tx.send(Request::ShowNexusPage { screen, page });
+            }
+        }
+    });
+    sync_nexus(ui);
+}
+
 fn sync_nexus(ui: &AppWindow) {
     with_app(|app| {
         let nx = &app.cfg.nexus;
-        ui.set_nexus_mode(match nx.mode {
-            NexusMode::Buttons => 0,
-            NexusMode::Sysinfo => 1,
-            NexusMode::Clock => 2,
-            NexusMode::Media => 3,
-            NexusMode::Gaming => 4,
-            NexusMode::Call => 5,
-        });
+        let visible = nx.visible_screens().count();
+        let screens: Vec<_> = nx
+            .screens()
+            .map(|screen| {
+                let label = match screen {
+                    NexusScreen::Custom(i) => match nx.button_screens[i].name.as_str() {
+                        "" => "Custom screen",
+                        name => name,
+                    },
+                    NexusScreen::BuiltIn(mode) => match mode {
+                        NexusMode::Buttons => "Buttons",
+                        NexusMode::Sysinfo => "System info",
+                        NexusMode::Clock => "Clock",
+                        NexusMode::Media => "Now playing",
+                        NexusMode::Gaming => "Game stats",
+                        NexusMode::Call => "Call",
+                    },
+                };
+                let shown = nx.is_visible(screen);
+                NexusScreenRow { title: ss(label), shown, can_toggle: !shown || visible > 1 }
+            })
+            .collect();
+        ui.set_nexus_screens(ModelRc::from(Rc::new(VecModel::from(screens))));
+        ui.set_nexus_custom_screen_count(nx.button_screens.len() as i32);
         sync_game_stats(ui, &nx.game_metrics);
         ui.set_nexus_brightness(nx.brightness as f32);
-        ui.set_nexus_pages(strings(
-            nx.pages.iter().map(|p| if p.name.is_empty() { "Page".to_string() } else { p.name.clone() }),
-        ));
-        let page = (ui.get_nexus_page().max(0) as usize).min(nx.pages.len() - 1);
+        let screen = (ui.get_nexus_screen().max(0) as usize).min(nx.button_screens.len() - 1);
+        ui.set_nexus_screen(screen as i32);
+        let custom = &nx.button_screens[screen];
+        ui.set_nexus_pages(strings(custom.pages.iter().map(|page| page.name.as_str())));
+        ui.set_nexus_can_remove_screen(nx.button_screens.len() > 1 && (custom.hidden || visible > 1));
+        let page = (ui.get_nexus_page().max(0) as usize).min(custom.pages.len() - 1);
         ui.set_nexus_page(page as i32);
-        let buttons = &nx.pages[page].buttons;
+        let buttons = &custom.pages[page].buttons;
         ui.set_nexus_buttons(strings(
             buttons.iter().map(|b| if b.label.is_empty() { "(no label)".to_string() } else { b.label.clone() }),
         ));
@@ -800,9 +862,15 @@ fn install_update(ui: &AppWindow) {
 
 fn refresh_nexus_preview(ui: &AppWindow) {
     with_app(|app| {
-        let page = (ui.get_nexus_page().max(0) as usize).min(app.cfg.nexus.pages.len() - 1);
-        let sel = (app.cfg.nexus.mode == NexusMode::Buttons).then(|| ui.get_nexus_button().max(0) as usize);
-        let img = render::nexus::render(&app.cfg.nexus, page, sel, &app.tel, app.cfg.settings.fahrenheit);
+        let nx = &app.cfg.nexus;
+        let screen = match ui.get_nexus_mode() {
+            0 => NexusScreen::Custom(ui.get_nexus_screen() as usize),
+            i => NexusScreen::BuiltIn(NexusMode::BUILT_IN_SCREENS[i as usize - 1]),
+        };
+        ui.set_nexus_preview_shown(nx.is_visible(screen));
+        let sel = (screen.mode() == NexusMode::Buttons).then(|| ui.get_nexus_button().max(0) as usize);
+        let img =
+            render::nexus::render(nx, screen, ui.get_nexus_page() as usize, sel, &app.tel, app.cfg.settings.fahrenheit);
         ui.set_nexus_image(to_image(&img));
     });
 }
@@ -888,12 +956,13 @@ fn edit_channel(ui: &AppWindow, f: impl FnOnce(&mut ChannelCooling, bool)) {
 }
 
 fn edit_button(ui: &AppWindow, f: impl FnOnce(&mut NexusButton)) {
+    let screen = ui.get_nexus_screen() as usize;
     let page = ui.get_nexus_page().max(0) as usize;
     let bi = ui.get_nexus_button().max(0) as usize;
     edit(
         ui,
         |cfg| {
-            if let Some(b) = cfg.nexus.pages.get_mut(page).and_then(|p| p.buttons.get_mut(bi)) {
+            if let Some(b) = cfg.nexus.page_mut(screen, page).and_then(|p| p.buttons.get_mut(bi)) {
                 f(b);
             }
         },
@@ -1153,6 +1222,13 @@ fn main() -> anyhow::Result<()> {
     });
 
     ui.set_ambilight_devices(with_app(|app| ModelRc::from(app.ambilight_devices.clone())));
+    let initial_nexus_screen = with_app(|app| {
+        let nx = &app.cfg.nexus;
+        nx.visible_screens().find(|screen| screen.mode() == nx.mode).or_else(|| nx.visible_screens().next())
+    });
+    if let Some(screen) = initial_nexus_screen {
+        set_nexus_preview_screen(&ui, screen);
+    }
 
     // -- colour helpers used inside the .slint file
     let util = ui.global::<Util>();
@@ -1472,26 +1548,10 @@ fn main() -> anyhow::Result<()> {
 
     // -- nexus
     let w = ui.as_weak();
-    ui.on_nexus_changed(move || {
+    ui.on_nexus_brightness_changed(move || {
         let ui = w.unwrap();
-        let modes = [
-            NexusMode::Buttons,
-            NexusMode::Sysinfo,
-            NexusMode::Clock,
-            NexusMode::Media,
-            NexusMode::Gaming,
-            NexusMode::Call,
-        ];
-        let mode = modes[ui.get_nexus_mode().clamp(0, modes.len() as i32 - 1) as usize];
         let brightness = ui.get_nexus_brightness().round().clamp(0.0, 100.0) as u8;
-        edit(
-            &ui,
-            |cfg| {
-                cfg.nexus.mode = mode;
-                cfg.nexus.brightness = brightness;
-            },
-            sync_nexus,
-        );
+        edit(&ui, |cfg| cfg.nexus.brightness = brightness, sync_nexus);
     });
     let w = ui.as_weak();
     ui.on_game_metric_toggled(move |i, on| {
@@ -1530,46 +1590,86 @@ fn main() -> anyhow::Result<()> {
         sync_nexus(&ui);
     });
     let w = ui.as_weak();
-    ui.on_nexus_page_selected(move |_| {
-        let ui = w.unwrap();
-        ui.set_nexus_button(0);
-        sync_nexus(&ui);
+    ui.on_nexus_screen_selected(move |index| {
+        if let Some(screen) = with_app(|app| app.cfg.nexus.screens().nth(index as usize)) {
+            select_nexus_screen(&w.unwrap(), screen);
+        }
     });
     let w = ui.as_weak();
-    ui.on_nexus_page_add(move || {
+    ui.on_nexus_screen_toggled(move |index, shown| {
+        let screen = with_app(|app| app.cfg.nexus.screens().nth(index as usize));
+        if let Some(screen) = screen {
+            edit(&w.unwrap(), |cfg| cfg.nexus.set_visible(screen, shown), sync_nexus);
+        }
+    });
+    let w = ui.as_weak();
+    ui.on_nexus_screen_add(move || {
         let ui = w.unwrap();
-        let n = with_app(|a| a.cfg.nexus.pages.len());
+        let index = with_app(|app| app.cfg.nexus.button_screens.len());
         edit(
             &ui,
             |cfg| {
-                cfg.nexus.pages.push(NexusPage {
-                    name: format!("Page {}", n + 1),
-                    buttons: vec![
-                        NexusButton::default(),
-                        NexusButton {
-                            label: "›".into(),
-                            text_color: "#00c8ff".into(),
-                            color: "#2a2a3a".into(),
-                            action: Action::Page("next".into()),
-                        },
-                    ],
+                cfg.nexus.button_screens.push(NexusButtonScreen {
+                    name: format!("Screen {}", index + 1),
+                    hidden: false,
+                    pages: vec![NexusPage::new("Page 1".into())],
                 });
             },
             |_| {},
         );
-        ui.set_nexus_page(n as i32);
-        ui.set_nexus_button(0);
-        sync_nexus(&ui);
+        select_nexus_screen(&ui, NexusScreen::Custom(index));
+    });
+    let w = ui.as_weak();
+    ui.on_nexus_screen_remove(move || {
+        let ui = w.unwrap();
+        let index = ui.get_nexus_screen() as usize;
+        edit(
+            &ui,
+            |cfg| {
+                let nx = &mut cfg.nexus;
+                if nx.button_screens.len() > 1
+                    && nx
+                        .button_screens
+                        .get(index)
+                        .is_some_and(|screen| screen.hidden || nx.visible_screens().count() > 1)
+                {
+                    nx.button_screens.remove(index);
+                }
+            },
+            sync_nexus,
+        );
+    });
+    let w = ui.as_weak();
+    ui.on_nexus_screen_rename(move |name| {
+        let ui = w.unwrap();
+        let index = ui.get_nexus_screen() as usize;
+        edit(&ui, |cfg| cfg.nexus.button_screens[index].name = name.trim().into(), sync_nexus);
+    });
+    let w = ui.as_weak();
+    ui.on_nexus_page_selected(move |page| select_nexus_page(&w.unwrap(), page as usize));
+    let w = ui.as_weak();
+    ui.on_nexus_page_add(move || {
+        let ui = w.unwrap();
+        let screen = ui.get_nexus_screen() as usize;
+        let page = with_app(|app| app.cfg.nexus.button_screens[screen].pages.len());
+        edit(
+            &ui,
+            |cfg| cfg.nexus.button_screens[screen].pages.push(NexusPage::new(format!("Page {}", page + 1))),
+            |_| {},
+        );
+        select_nexus_page(&ui, page);
     });
     let w = ui.as_weak();
     ui.on_nexus_page_remove(move || {
         let ui = w.unwrap();
-        let page = ui.get_nexus_page().max(0) as usize;
+        let screen = ui.get_nexus_screen() as usize;
+        let page = ui.get_nexus_page() as usize;
         edit(
             &ui,
             |cfg| {
-                if cfg.nexus.pages.len() > 1 && page < cfg.nexus.pages.len() {
-                    cfg.nexus.pages.remove(page);
+                let pages = &mut cfg.nexus.button_screens[screen].pages;
+                if pages.len() > 1 && page < pages.len() {
+                    pages.remove(page);
                 }
             },
             sync_nexus,
@@ -1578,12 +1678,16 @@ fn main() -> anyhow::Result<()> {
     let w = ui.as_weak();
     ui.on_nexus_page_rename(move |name| {
         let ui = w.unwrap();
-        let page = ui.get_nexus_page().max(0) as usize;
+        let screen = ui.get_nexus_screen() as usize;
+        let page = ui.get_nexus_page() as usize;
         edit(
             &ui,
             |cfg| {
-                if let Some(p) = cfg.nexus.pages.get_mut(page) {
-                    p.name = name.trim().to_string();
+                if let Some(page) = cfg.nexus.page_mut(screen, page) {
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        page.name = name.into();
+                    }
                 }
             },
             sync_nexus,
@@ -1594,12 +1698,13 @@ fn main() -> anyhow::Result<()> {
     let w = ui.as_weak();
     ui.on_nexus_button_add(move || {
         let ui = w.unwrap();
+        let screen = ui.get_nexus_screen() as usize;
         let page = ui.get_nexus_page().max(0) as usize;
         let mut new_index = 0;
         edit(
             &ui,
             |cfg| {
-                if let Some(p) = cfg.nexus.pages.get_mut(page) {
+                if let Some(p) = cfg.nexus.page_mut(screen, page) {
                     // Insert before a trailing "next page" button so navigation stays at the end.
                     let at = if p.buttons.last().is_some_and(|b| matches!(b.action, Action::Page(_))) {
                         p.buttons.len() - 1
@@ -1618,11 +1723,12 @@ fn main() -> anyhow::Result<()> {
     let w = ui.as_weak();
     ui.on_nexus_button_remove(move || {
         let ui = w.unwrap();
+        let screen = ui.get_nexus_screen() as usize;
         let (page, bi) = (ui.get_nexus_page().max(0) as usize, ui.get_nexus_button().max(0) as usize);
         edit(
             &ui,
             |cfg| {
-                if let Some(p) = cfg.nexus.pages.get_mut(page)
+                if let Some(p) = cfg.nexus.page_mut(screen, page)
                     && p.buttons.len() > 1
                     && bi < p.buttons.len()
                 {
@@ -1635,13 +1741,14 @@ fn main() -> anyhow::Result<()> {
     let w = ui.as_weak();
     ui.on_nexus_button_move(move |dir| {
         let ui = w.unwrap();
+        let screen = ui.get_nexus_screen() as usize;
         let (page, bi) = (ui.get_nexus_page().max(0) as usize, ui.get_nexus_button().max(0) as usize);
         let target = bi as i32 + dir;
         let mut moved = false;
         edit(
             &ui,
             |cfg| {
-                if let Some(p) = cfg.nexus.pages.get_mut(page)
+                if let Some(p) = cfg.nexus.page_mut(screen, page)
                     && target >= 0
                     && (target as usize) < p.buttons.len()
                     && bi < p.buttons.len()
@@ -1764,12 +1871,21 @@ fn main() -> anyhow::Result<()> {
     let w = ui.as_weak();
     ui.on_btn_test(move || {
         let ui = w.unwrap();
-        let (page, bi) = (ui.get_nexus_page().max(0) as usize, ui.get_nexus_button().max(0) as usize);
-        with_app(|app| {
-            if let Some(b) = app.cfg.nexus.pages.get(page).and_then(|p| p.buttons.get(bi)) {
-                let _ = app.tx.send(Request::RunAction(b.action.clone()));
+        let screen = ui.get_nexus_screen() as usize;
+        let page = ui.get_nexus_page() as usize;
+        let button = ui.get_nexus_button() as usize;
+        let target = with_app(|app| {
+            let button = app.cfg.nexus.page(screen, page)?.buttons.get(button)?;
+            if let Action::Page(which) = &button.action {
+                app.cfg.nexus.button_screens[screen].page_target(page, which)
+            } else {
+                let _ = app.tx.send(Request::RunAction(button.action.clone()));
+                None
             }
         });
+        if let Some(page) = target {
+            select_nexus_page(&ui, page);
+        }
     });
 
     // -- settings

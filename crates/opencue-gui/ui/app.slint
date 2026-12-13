@@ -3,6 +3,7 @@ import { Button, ComboBox, Slider, Switch, CheckBox, LineEdit, ScrollView } from
 export struct ChannelInfo { id: string, name: string, rpm: string, duty: int, connected: bool }
 export struct Zone { id: string, name: string }
 export struct DeviceRow { name: string, detail: string, status: string, ok: bool }
+export struct NexusScreenRow { title: string, shown: bool, can-toggle: bool }
 export struct CurvePoint { t: float, d: float }
 export struct AmbilightDevice { id: string, name: string, px: float, py: float, tint: color, enabled: bool }
 
@@ -399,8 +400,13 @@ export component AppWindow inherits Window {
     // nexus
     in property <bool> nexus-present;
     in property <image> nexus-image;
+    in property <bool> nexus-preview-shown;
     in-out property <int> nexus-mode;
     in-out property <float> nexus-brightness;
+    in property <[NexusScreenRow]> nexus-screens;
+    in property <int> nexus-custom-screen-count;
+    in-out property <int> nexus-screen;
+    in property <bool> nexus-can-remove-screen;
     in property <[string]> nexus-pages;
     in-out property <int> nexus-page;
     in property <[string]> nexus-buttons;
@@ -418,7 +424,12 @@ export component AppWindow inherits Window {
     in-out property <int> btn-choice-index;
     in property <bool> btn-value-is-keys;
     in-out property <bool> recording;
-    callback nexus-changed();
+    callback nexus-brightness-changed();
+    callback nexus-screen-selected(int);
+    callback nexus-screen-toggled(int, bool);
+    callback nexus-screen-add();
+    callback nexus-screen-remove();
+    callback nexus-screen-rename(string);
     callback nexus-page-selected(int);
     callback nexus-page-add();
     callback nexus-page-remove();
@@ -1014,9 +1025,12 @@ export component AppWindow inherits Window {
             if root.page == 4: VerticalLayout {
                 spacing: 16px;
                 Card {
+                    height: 160px;
                     title: !root.nexus-present ? "NEXUS (not detected; preview only)"
+                        : !root.nexus-preview-shown ? "NEXUS · hidden screen preview"
                         : root.nexus-mode == 3 ? "NEXUS · click to control playback, or the track to switch player"
-                        : "NEXUS · click a button to edit it";
+                        : root.nexus-mode == 0 ? "NEXUS · click a button to edit it"
+                        : "NEXUS";
                     Rectangle {
                         height: 72px;
                         border-radius: 6px;
@@ -1031,236 +1045,293 @@ export component AppWindow inherits Window {
                             TouchArea { clicked => { root.nexus-clicked(self.mouse-x / self.width); } }
                         }
                     }
-                    HorizontalLayout {
-                        spacing: 12px;
-                        Text { text: "Mode"; color: Theme.text; vertical-alignment: center; }
-                        Segmented {
-                            items: ["Buttons", "System info", "Clock", "Now playing", "Game stats", "Call"];
-                            current <=> root.nexus-mode;
-                            selected => { root.nexus-changed(); }
-                        }
-                        Rectangle { width: 20px; }
-                        SliderRow { label: "Brightness"; value <=> root.nexus-brightness; changed => { root.nexus-changed(); } }
-                    }
+                    SliderRow { label: "Brightness"; value <=> root.nexus-brightness; changed => { root.nexus-brightness-changed(); } }
                 }
-                if root.nexus-mode == 4: HorizontalLayout {
+                HorizontalLayout {
                     spacing: 16px;
+                    vertical-stretch: 1;
                     Card {
-                        title: "SHOW ON THE NEXUS · " + root.game-metrics-count;
-                        HorizontalLayout {
-                            spacing: 24px;
-                            VerticalLayout {
-                                spacing: 2px;
-                                for m[i] in root.game-metrics-a: CheckBox {
-                                    text: m;
-                                    checked: root.game-metrics-a-on[i];
-                                    toggled => { root.game-metric-toggled(i, self.checked); }
+                        title: "SCREENS";
+                        width: 236px;
+                        vertical-stretch: 1;
+                        Button { text: "Add screen"; clicked => { root.nexus-screen-add(); } }
+                        screen-list := ScrollView {
+                            horizontal-scrollbar-policy: always-off;
+                            content-width: self.visible-width;
+                            content-height: screen-rows.height;
+                            screen-rows := VerticalLayout {
+                                x: 0px;
+                                y: 0px;
+                                width: screen-list.visible-width - 16px;
+                                height: self.preferred-height;
+                                spacing: 10px;
+                                for screen[i] in root.nexus-screens: HorizontalLayout {
+                                    spacing: 4px;
+                                    ListRow {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        title: screen.title;
+                                        dim: !screen.shown;
+                                        active: i == (root.nexus-mode == 0 ? root.nexus-screen : root.nexus-custom-screen-count + root.nexus-mode - 1);
+                                        clicked => { root.nexus-screen-selected(i); }
+                                    }
+                                    CheckBox {
+                                        width: 72px;
+                                        text: "Show";
+                                        checked: screen.shown;
+                                        enabled: screen.can-toggle;
+                                        toggled => { root.nexus-screen-toggled(i, self.checked); }
+                                    }
                                 }
                             }
-                            VerticalLayout {
-                                spacing: 2px;
-                                for m[i] in root.game-metrics-b: CheckBox {
-                                    text: m;
-                                    checked: root.game-metrics-b-on[i];
-                                    toggled => { root.game-metric-toggled(i + root.game-metrics-a.length, self.checked); }
-                                }
-                            }
-                        }
-                        Rectangle { vertical-stretch: 1; }
-                    }
-                    Card {
-                        title: "FPS FROM MANGOHUD";
-                        Text {
-                            text: "FPS, lows and stutters come from MangoHud. Setting it up turns it on for every Vulkan game (including Proton games), with its overlay made invisible. OpenGL-only games still need the launch option mangohud %command%. Lows and stutters cover the last 30 seconds. Temperatures, load, power and VRAM work without it.";
-                            color: Theme.muted;
-                            wrap: word-wrap;
-                        }
-                        Text { text: root.mangohud-status; color: Theme.text; wrap: word-wrap; }
-                        if root.mangohud-ready: Switch {
-                            text: "Show MangoHud's overlay in games";
-                            checked <=> root.mangohud-overlay;
-                            toggled => { root.mangohud-overlay-toggled(self.checked); }
-                        }
-                        if root.mangohud-ready: Text {
-                            text: "Running games pick this up within a second. For a key combo, add a shortcut in System Settings (Keyboard, Shortcuts, Add New, Command) that runs: " + root.overlay-command;
-                            color: Theme.muted;
-                            wrap: word-wrap;
-                        }
-                        if root.mangohud-can-setup: HorizontalLayout {
-                            alignment: start;
-                            Button { text: "Set up MangoHud"; clicked => { root.mangohud-setup(); } }
-                        }
-                        Rectangle { vertical-stretch: 1; }
-                    }
-                }
-                if root.nexus-mode == 5: HorizontalLayout {
-                    spacing: 16px;
-                    Card {
-                        title: "DISCORD";
-                        Text { text: root.discord-status; color: root.discord-connected ? Theme.ok : Theme.text; wrap: word-wrap; }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: start;
-                            if !root.discord-connected && root.discord-has-app: Button {
-                                text: "Connect";
-                                clicked => { root.discord-connect(); }
-                            }
-                            if root.discord-connected: Button {
-                                text: "Disconnect";
-                                clicked => { root.discord-disconnect(); }
-                            }
-                        }
-                        Text {
-                            text: "Mute, deafen, camera, screen share and leave work from this mode, from Discord buttons on any page (action: Discord call), and from the terminal or a keyboard shortcut: opencue discord mute.";
-                            color: Theme.muted;
-                            wrap: word-wrap;
-                        }
-                        Rectangle { vertical-stretch: 1; }
-                    }
-                    Card {
-                        title: "DISCORD APPLICATION";
-                        Text {
-                            text: "Discord only lets apps you own control calls. Once: create an application at discord.com/developers/applications, add the redirect http://localhost under OAuth2, then paste its Client ID and Client Secret here. Discord asks you to authorise OpenCUE.";
-                            color: Theme.muted;
-                            wrap: word-wrap;
-                        }
-                        discord-id := LineEdit { placeholder-text: root.discord-has-app ? "Client ID (saved)" : "Client ID"; }
-                        discord-secret := LineEdit { placeholder-text: root.discord-has-app ? "Client Secret (saved)" : "Client Secret"; input-type: password; }
-                        HorizontalLayout {
-                            alignment: start;
-                            Button {
-                                text: "Save and connect";
-                                enabled: discord-id.text != "" && discord-secret.text != "";
-                                clicked => {
-                                    root.discord-save(discord-id.text, discord-secret.text);
-                                    discord-secret.text = "";
-                                }
-                            }
-                        }
-                        Rectangle { vertical-stretch: 1; }
-                    }
-                }
-                if root.nexus-mode == 0: HorizontalLayout {
-                    spacing: 16px;
-                    Card {
-                        title: "PAGES";
-                        width: 220px;
-                        for p[i] in root.nexus-pages: ListRow {
-                            title: p;
-                            active: i == root.nexus-page;
-                            clicked => {
-                                root.nexus-page = i;
-                                root.nexus-page-selected(i);
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 6px;
-                            Button { text: "Add"; clicked => { root.nexus-page-add(); } }
-                            Button { text: "Remove"; enabled: root.nexus-pages.length > 1; clicked => { root.nexus-page-remove(); } }
                         }
                         LineEdit {
-                            placeholder-text: "Rename page (Enter)";
-                            accepted(t) => { root.nexus-page-rename(t); }
+                            enabled: root.nexus-mode == 0;
+                            placeholder-text: "Rename screen (Enter)";
+                            accepted(t) => { root.nexus-screen-rename(t); }
                         }
-                        Rectangle { vertical-stretch: 1; horizontal-stretch: 1; }
+                        Button {
+                            text: "Remove screen";
+                            enabled: root.nexus-mode == 0 && root.nexus-can-remove-screen;
+                            clicked => { root.nexus-screen-remove(); }
+                        }
                     }
-                    Card {
-                        title: "BUTTONS";
-                        width: 220px;
-                        for b[i] in root.nexus-buttons: ListRow {
-                            title: b;
-                            active: i == root.nexus-button;
-                            clicked => {
-                                root.nexus-button = i;
-                                root.nexus-button-selected(i);
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 6px;
-                            Button { text: "Add"; enabled: root.nexus-buttons.length < 8; clicked => { root.nexus-button-add(); } }
-                            Button { text: "Remove"; enabled: root.nexus-buttons.length > 1; clicked => { root.nexus-button-remove(); } }
-                        }
-                        HorizontalLayout {
-                            spacing: 6px;
-                            Button { text: "◀ Move"; clicked => { root.nexus-button-move(-1); } }
-                            Button { text: "Move ▶"; clicked => { root.nexus-button-move(1); } }
-                        }
-                        Rectangle { vertical-stretch: 1; horizontal-stretch: 1; }
-                    }
-                    Card {
-                        title: "BUTTON";
-                        HorizontalLayout {
-                            spacing: 12px;
-                            Text { text: "Label"; color: Theme.text; width: 90px; vertical-alignment: center; }
-                            LineEdit { text <=> root.btn-label; edited => { root.button-changed(); } }
-                        }
-                        HorizontalLayout {
-                            spacing: 12px;
-                            Text { text: "Action"; color: Theme.text; width: 90px; vertical-alignment: center; }
-                            ComboBox {
-                                model: root.action-names;
-                                current-index <=> root.btn-action;
-                                selected => { root.btn-action-changed(self.current-index); }
-                            }
-                        }
-                        if root.btn-value-is-choice: HorizontalLayout {
-                            spacing: 12px;
-                            Text { text: root.btn-choice-label; color: Theme.text; width: 90px; vertical-alignment: center; }
-                            ComboBox {
-                                model: root.choice-names;
-                                current-index <=> root.btn-choice-index;
-                                selected => { root.button-changed(); }
-                            }
-                        }
-                        if root.btn-value-hint != "" && !root.btn-value-is-choice: HorizontalLayout {
-                            spacing: 12px;
-                            Text { text: "Value"; color: Theme.text; width: 90px; vertical-alignment: center; }
-                            LineEdit {
-                                text <=> root.btn-value;
-                                placeholder-text: root.btn-value-hint;
-                                edited => { root.button-changed(); }
-                            }
-                            if root.btn-value-is-keys: Button {
-                                text: root.recording ? "Press keys…" : "Record";
-                                primary: root.recording;
-                                clicked => {
-                                    root.recording = !root.recording;
-                                    if (root.recording) { recorder.focus(); }
+                    nexus-editor := ScrollView {
+                        // Keep the editor's scrollable content out of the page's size calculation.
+                        min-width: 0px;
+                        min-height: 0px;
+                        content-width: editor-content.width + 16px;
+                        content-height: editor-content.height;
+                        property <int> selected-mode: root.nexus-mode;
+                        property <int> selected-screen: root.nexus-screen;
+                        changed selected-mode => { self.content-y = 0px; self.content-x = 0px; }
+                        changed selected-screen => { self.content-y = 0px; self.content-x = 0px; }
+                        editor-content := VerticalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: max(self.min-width, nexus-editor.visible-width - 16px);
+                            height: self.preferred-height;
+                            spacing: 16px;
+                            if root.nexus-mode == 4: HorizontalLayout {
+                                spacing: 16px;
+                                Card {
+                                    title: "SHOW ON THE NEXUS · " + root.game-metrics-count;
+                                    HorizontalLayout {
+                                        spacing: 24px;
+                                        VerticalLayout {
+                                            spacing: 2px;
+                                            for m[i] in root.game-metrics-a: CheckBox {
+                                                text: m;
+                                                checked: root.game-metrics-a-on[i];
+                                                toggled => { root.game-metric-toggled(i, self.checked); }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 2px;
+                                            for m[i] in root.game-metrics-b: CheckBox {
+                                                text: m;
+                                                checked: root.game-metrics-b-on[i];
+                                                toggled => { root.game-metric-toggled(i + root.game-metrics-a.length, self.checked); }
+                                            }
+                                        }
+                                    }
+                                    Rectangle { vertical-stretch: 1; }
+                                }
+                                Card {
+                                    title: "FPS FROM MANGOHUD";
+                                    Text {
+                                        text: "FPS, lows and stutters come from MangoHud. Setting it up turns it on for every Vulkan game (including Proton games), with its overlay made invisible. OpenGL-only games still need the launch option mangohud %command%. Lows and stutters cover the last 30 seconds. Temperatures, load, power and VRAM work without it.";
+                                        color: Theme.muted;
+                                        wrap: word-wrap;
+                                    }
+                                    Text { text: root.mangohud-status; color: Theme.text; wrap: word-wrap; }
+                                    if root.mangohud-ready: Switch {
+                                        text: "Show MangoHud's overlay in games";
+                                        checked <=> root.mangohud-overlay;
+                                        toggled => { root.mangohud-overlay-toggled(self.checked); }
+                                    }
+                                    if root.mangohud-ready: Text {
+                                        text: "Running games pick this up within a second. For a key combo, add a shortcut in System Settings (Keyboard, Shortcuts, Add New, Command) that runs: " + root.overlay-command;
+                                        color: Theme.muted;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.mangohud-can-setup: HorizontalLayout {
+                                        alignment: start;
+                                        Button { text: "Set up MangoHud"; clicked => { root.mangohud-setup(); } }
+                                    }
+                                    Rectangle { vertical-stretch: 1; }
                                 }
                             }
-                        }
-                        recorder := FocusScope {
-                            width: 0px;
-                            height: 0px;
-                            enabled: root.recording;
-                            key-pressed(e) => {
-                                if (!root.recording) { return reject; }
-                                if (e.text == Key.Shift || e.text == Key.Control || e.text == Key.Alt || e.text == Key.Meta) { return accept; }
-                                root.key-recorded(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta);
-                                root.recording = false;
-                                accept
+                            if root.nexus-mode == 5: HorizontalLayout {
+                                spacing: 16px;
+                                Card {
+                                    title: "DISCORD";
+                                    Text { text: root.discord-status; color: root.discord-connected ? Theme.ok : Theme.text; wrap: word-wrap; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        if !root.discord-connected && root.discord-has-app: Button {
+                                            text: "Connect";
+                                            clicked => { root.discord-connect(); }
+                                        }
+                                        if root.discord-connected: Button {
+                                            text: "Disconnect";
+                                            clicked => { root.discord-disconnect(); }
+                                        }
+                                    }
+                                    Text {
+                                        text: "Mute, deafen, camera, screen share and leave work from this mode, from Discord buttons on any page (action: Discord call), and from the terminal or a keyboard shortcut: opencue discord mute.";
+                                        color: Theme.muted;
+                                        wrap: word-wrap;
+                                    }
+                                    Rectangle { vertical-stretch: 1; }
+                                }
+                                Card {
+                                    title: "DISCORD APPLICATION";
+                                    Text {
+                                        text: "Discord only lets apps you own control calls. Once: create an application at discord.com/developers/applications, add the redirect http://localhost under OAuth2, then paste its Client ID and Client Secret here. Discord asks you to authorise OpenCUE.";
+                                        color: Theme.muted;
+                                        wrap: word-wrap;
+                                    }
+                                    discord-id := LineEdit { placeholder-text: root.discord-has-app ? "Client ID (saved)" : "Client ID"; }
+                                    discord-secret := LineEdit { placeholder-text: root.discord-has-app ? "Client Secret (saved)" : "Client Secret"; input-type: password; }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        Button {
+                                            text: "Save and connect";
+                                            enabled: discord-id.text != "" && discord-secret.text != "";
+                                            clicked => {
+                                                root.discord-save(discord-id.text, discord-secret.text);
+                                                discord-secret.text = "";
+                                            }
+                                        }
+                                    }
+                                    Rectangle { vertical-stretch: 1; }
+                                }
                             }
-                        }
-                        HorizontalLayout {
-                            spacing: 16px;
-                            vertical-stretch: 0;
-                            VerticalLayout {
-                                spacing: 6px;
-                                vertical-stretch: 0;
-                                Label { text: "BUTTON COLOR"; }
-                                ColorField { value <=> root.btn-color; changed => { root.button-changed(); } }
+                            if root.nexus-mode == 0: Card {
+                                title: "PAGES";
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    ComboBox {
+                                        model: root.nexus-pages;
+                                        current-index: root.nexus-page;
+                                        selected => { root.nexus-page-selected(self.current-index); }
+                                    }
+                                    Button { text: "Add page"; clicked => { root.nexus-page-add(); } }
+                                    Button {
+                                        text: "Remove page";
+                                        enabled: root.nexus-pages.length > 1;
+                                        clicked => { root.nexus-page-remove(); }
+                                    }
+                                }
+                                LineEdit {
+                                    placeholder-text: "Rename page (Enter)";
+                                    accepted(t) => { root.nexus-page-rename(t); }
+                                }
                             }
-                            VerticalLayout {
-                                spacing: 6px;
-                                vertical-stretch: 0;
-                                Label { text: "TEXT COLOR"; }
-                                ColorField { value <=> root.btn-text-color; changed => { root.button-changed(); } }
+                            if root.nexus-mode == 0: HorizontalLayout {
+                                spacing: 16px;
+                                Card {
+                                    title: "BUTTONS";
+                                    width: 184px;
+                                    for b[i] in root.nexus-buttons: ListRow {
+                                        title: b;
+                                        active: i == root.nexus-button;
+                                        clicked => {
+                                            root.nexus-button = i;
+                                            root.nexus-button-selected(i);
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Button { text: "Add"; enabled: root.nexus-buttons.length < 8; clicked => { root.nexus-button-add(); } }
+                                        Button { text: "Remove"; enabled: root.nexus-buttons.length > 1; clicked => { root.nexus-button-remove(); } }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Button { text: "◀ Move"; clicked => { root.nexus-button-move(-1); } }
+                                        Button { text: "Move ▶"; clicked => { root.nexus-button-move(1); } }
+                                    }
+                                    Rectangle { vertical-stretch: 1; horizontal-stretch: 1; }
+                                }
+                                Card {
+                                    title: "BUTTON";
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        Text { text: "Label"; color: Theme.text; width: 90px; vertical-alignment: center; }
+                                        LineEdit { text <=> root.btn-label; edited => { root.button-changed(); } }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        Text { text: "Action"; color: Theme.text; width: 90px; vertical-alignment: center; }
+                                        ComboBox {
+                                            model: root.action-names;
+                                            current-index <=> root.btn-action;
+                                            selected => { root.btn-action-changed(self.current-index); }
+                                        }
+                                    }
+                                    if root.btn-value-is-choice: HorizontalLayout {
+                                        spacing: 12px;
+                                        Text { text: root.btn-choice-label; color: Theme.text; width: 90px; vertical-alignment: center; }
+                                        ComboBox {
+                                            model: root.choice-names;
+                                            current-index <=> root.btn-choice-index;
+                                            selected => { root.button-changed(); }
+                                        }
+                                    }
+                                    if root.btn-value-hint != "" && !root.btn-value-is-choice: HorizontalLayout {
+                                        spacing: 12px;
+                                        Text { text: "Value"; color: Theme.text; width: 90px; vertical-alignment: center; }
+                                        LineEdit {
+                                            text <=> root.btn-value;
+                                            placeholder-text: root.btn-value-hint;
+                                            edited => { root.button-changed(); }
+                                        }
+                                        if root.btn-value-is-keys: Button {
+                                            text: root.recording ? "Press keys…" : "Record";
+                                            primary: root.recording;
+                                            clicked => {
+                                                root.recording = !root.recording;
+                                                if (root.recording) { recorder.focus(); }
+                                            }
+                                        }
+                                    }
+                                    recorder := FocusScope {
+                                        width: 0px;
+                                        height: 0px;
+                                        enabled: root.recording;
+                                        key-pressed(e) => {
+                                            if (!root.recording) { return reject; }
+                                            if (e.text == Key.Shift || e.text == Key.Control || e.text == Key.Alt || e.text == Key.Meta) { return accept; }
+                                            root.key-recorded(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta);
+                                            root.recording = false;
+                                            accept
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        vertical-stretch: 0;
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            vertical-stretch: 0;
+                                            Label { text: "BUTTON COLOR"; }
+                                            ColorField { value <=> root.btn-color; changed => { root.button-changed(); } }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            vertical-stretch: 0;
+                                            Label { text: "TEXT COLOR"; }
+                                            ColorField { value <=> root.btn-text-color; changed => { root.button-changed(); } }
+                                        }
+                                    }
+                                    Rectangle { vertical-stretch: 1; horizontal-stretch: 1; }
+                                    HorizontalLayout {
+                                        Rectangle { vertical-stretch: 1; horizontal-stretch: 1; }
+                                        Button { text: "Test action"; clicked => { root.btn-test(); } }
+                                    }
+                                }
                             }
-                        }
-                        Rectangle { vertical-stretch: 1; horizontal-stretch: 1; }
-                        HorizontalLayout {
-                            Rectangle { vertical-stretch: 1; horizontal-stretch: 1; }
-                            Button { text: "Test action"; clicked => { root.btn-test(); } }
                         }
                     }
                 }

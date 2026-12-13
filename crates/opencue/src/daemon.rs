@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use opencue_core::config::{
-    Action, Config, LcdMode, Lighting, NexusConfig, NexusMode, Profile, STRIMER_ATX, STRIMER_GPU, Sensor,
+    Action, Config, LcdMode, Lighting, NexusConfig, NexusMode, NexusScreen, Profile, STRIMER_ATX, STRIMER_GPU, Sensor,
 };
 use opencue_core::cooling::{DutyController, curve};
 use opencue_core::devices::commander_core::{self, CommanderCore, channel_name, led_device_name};
@@ -119,7 +119,7 @@ impl Shared {
         if previous.nexus.mode != cfg.nexus.mode {
             screen.mode = cfg.nexus.mode;
         }
-        screen.page %= cfg.nexus.pages.len();
+        screen.reconcile(&cfg.nexus);
         *previous = cfg;
         self.rev.fetch_add(1, Ordering::Release);
     }
@@ -130,7 +130,23 @@ impl Shared {
 
     fn swipe_nexus(&self, direction: Swipe) {
         let cfg = self.config.read().unwrap();
-        self.nexus_screen.lock().unwrap().swipe(cfg.nexus.pages.len(), direction);
+        self.nexus_screen.lock().unwrap().swipe(&cfg.nexus, direction);
+    }
+
+    fn show_nexus_screen(&self, screen: NexusScreen, page: usize) -> Result<()> {
+        let cfg = self.config.read().unwrap();
+        if !cfg.nexus.is_visible(screen) {
+            bail!("that NEXUS screen is hidden or no longer exists");
+        }
+        if let NexusScreen::Custom(index) = screen
+            && cfg.nexus.page(index, page).is_none()
+        {
+            bail!("that NEXUS page no longer exists");
+        }
+        let mut selected = self.nexus_screen.lock().unwrap();
+        selected.select(screen);
+        selected.page = page;
+        Ok(())
     }
 
     fn update_config(&self, f: impl FnOnce(&mut Config)) {
@@ -557,12 +573,11 @@ fn nexus_loop(sh: &Arc<Shared>, nexus: &Nexus, touches: &mpsc::Receiver<Touch>) 
     let mut seen_screen = None;
 
     while !sh.stopping() {
-        let (mut cfg, screen, rev) = {
+        let (cfg, screen, rev) = {
             let cfg = sh.config.read().unwrap();
             (cfg.clone(), sh.nexus_screen(), sh.rev())
         };
-        let nx = &mut cfg.nexus;
-        nx.mode = screen.mode;
+        let nx = &cfg.nexus;
         if brightness != Some(nx.brightness) {
             nexus.set_brightness(nx.brightness)?;
             brightness = Some(nx.brightness);
@@ -576,10 +591,10 @@ fn nexus_loop(sh: &Arc<Shared>, nexus: &Nexus, touches: &mpsc::Receiver<Touch>) 
 
         if Instant::now() >= next_render {
             let t = sh.telemetry(|t| t.clone());
-            let img = render::nexus::render(nx, screen.page, pressed, &t, cfg.settings.fahrenheit);
+            let img = render::nexus::render(nx, screen.current(), screen.page, pressed, &t, cfg.settings.fahrenheit);
             nexus.write_rgba(img.as_raw())?;
             // The progress bar moves, and track changes should show up quickly.
-            let live = matches!(nx.mode, NexusMode::Media | NexusMode::Gaming | NexusMode::Call);
+            let live = matches!(screen.mode, NexusMode::Media | NexusMode::Gaming | NexusMode::Call);
             let every = if live { Duration::from_millis(500) } else { Duration::from_secs(1) };
             next_render = Instant::now() + every;
         }
@@ -596,7 +611,7 @@ fn nexus_loop(sh: &Arc<Shared>, nexus: &Nexus, touches: &mpsc::Receiver<Touch>) 
                         }
                     } else {
                         contact = Some((Contact::new(ev.x), screen, rev));
-                        pressed = nexus_control_at(nx, screen.page, ev.x);
+                        pressed = nexus_control_at(nx, screen, ev.x);
                         if pressed.is_some() {
                             next_render = Instant::now();
                         }
@@ -613,7 +628,7 @@ fn nexus_loop(sh: &Arc<Shared>, nexus: &Nexus, touches: &mpsc::Receiver<Touch>) 
                                 && sh.nexus_screen() == screen
                                 && sh.rev() == rev =>
                         {
-                            nexus_tap(sh, nx, screen.page, x);
+                            nexus_tap(sh, nx, screen, x);
                         }
                         _ => {}
                     }
@@ -626,18 +641,18 @@ fn nexus_loop(sh: &Arc<Shared>, nexus: &Nexus, touches: &mpsc::Receiver<Touch>) 
     Ok(())
 }
 
-fn nexus_control_at(nx: &NexusConfig, page: usize, x: u16) -> Option<usize> {
-    match nx.mode {
-        NexusMode::Buttons => render::nexus::button_at(x, nx.pages[page].buttons.len()),
+fn nexus_control_at(nx: &NexusConfig, screen: Screen, x: u16) -> Option<usize> {
+    match screen.mode {
+        NexusMode::Buttons => render::nexus::button_at(x, nx.page(screen.button_screen, screen.page)?.buttons.len()),
         NexusMode::Media => render::nexus::media_control_at(x),
         NexusMode::Call => render::nexus::call_control_at(x),
         NexusMode::Sysinfo | NexusMode::Clock | NexusMode::Gaming => None,
     }
 }
 
-fn nexus_tap(sh: &Arc<Shared>, nx: &NexusConfig, page: usize, x: u16) {
-    let control = nexus_control_at(nx, page, x);
-    match (nx.mode, control) {
+fn nexus_tap(sh: &Arc<Shared>, nx: &NexusConfig, screen: Screen, x: u16) {
+    let control = nexus_control_at(nx, screen, x);
+    match (screen.mode, control) {
         (NexusMode::Call, Some(i)) => {
             let cmd = opencue_core::config::DISCORD_ACTIONS[i].0;
             log::info!("Nexus: Discord '{cmd}' (touch x={x})");
@@ -649,9 +664,17 @@ fn nexus_tap(sh: &Arc<Shared>, nx: &NexusConfig, page: usize, x: u16) {
             let _ = sh.media.send(cmd.into());
         }
         (NexusMode::Buttons, Some(i)) => {
-            let button = &nx.pages[page].buttons[i];
+            let Some(button) = nx.page(screen.button_screen, screen.page).and_then(|page| page.buttons.get(i)) else {
+                return;
+            };
             log::info!("Nexus: '{}' tapped (touch x={x})", button.label);
             let action = button.action.clone();
+            if matches!(action, Action::Page(_)) {
+                if let Err(e) = perform(sh, &action) {
+                    log::error!("Nexus action {action:?} failed: {e:#}");
+                }
+                return;
+            }
             let sh = sh.clone();
             thread::spawn(move || {
                 if let Err(e) = perform(&sh, &action) {
@@ -694,17 +717,7 @@ pub fn perform(sh: &Shared, action: &Action) -> Result<()> {
         }
         Action::Page(which) => {
             let cfg = sh.config.read().unwrap();
-            let pages = cfg.nexus.pages.len();
-            let mut screen = sh.nexus_screen.lock().unwrap();
-            let cur = screen.page;
-            screen.page = match which.as_str() {
-                "next" => (cur + 1) % pages,
-                "prev" | "previous" => (cur + pages - 1) % pages,
-                n => {
-                    n.parse::<usize>().context("page must be next, prev or a number")?.saturating_sub(1).min(pages - 1)
-                }
-            };
-            Ok(())
+            sh.nexus_screen.lock().unwrap().change_page(&cfg.nexus, which)
         }
         Action::CycleLcd => {
             sh.update_config(|c| {
@@ -942,6 +955,16 @@ fn handle_client(sh: Arc<Shared>, stream: UnixStream) {
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error(format!("{e:#}")),
             },
+            Ok(Request::ShowNexusScreen(screen)) => match sh.show_nexus_screen(screen, 0) {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error(e.to_string()),
+            },
+            Ok(Request::ShowNexusPage { screen, page }) => {
+                match sh.show_nexus_screen(NexusScreen::Custom(screen), page) {
+                    Ok(()) => Response::Ok,
+                    Err(e) => Response::Error(e.to_string()),
+                }
+            }
             Ok(Request::DiscordConnect) => {
                 let _ = sh.discord.send(discord::Request::Connect);
                 Response::Ok
@@ -1051,14 +1074,15 @@ pub fn run() -> Result<()> {
     let (discord_tx, discord_rx) = mpsc::channel();
     let (ambilight_tx, ambilight_rx) = mpsc::channel();
     let config = Config::load();
-    let nexus_screen = Mutex::new(Screen { mode: config.nexus.mode, page: 0 });
+    let mut nexus_screen = Screen { mode: config.nexus.mode, ..Default::default() };
+    nexus_screen.reconcile(&config.nexus);
     let sh = Arc::new(Shared {
         config: RwLock::new(config),
         rev: AtomicU64::new(0),
         telemetry: Mutex::new(Telemetry::default()),
         stop,
         rescan: AtomicBool::new(false),
-        nexus_screen,
+        nexus_screen: Mutex::new(nexus_screen),
         media: media_tx,
         discord: discord_tx,
         ambilight: ambilight_tx,

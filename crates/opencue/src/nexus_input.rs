@@ -1,11 +1,9 @@
-use opencue_core::config::NexusMode;
+use anyhow::{Context, Result};
+use opencue_core::config::{NexusConfig, NexusMode, NexusScreen};
 
 // Raw horizontal units from the NEXUS touch reports.
 const TAP_SLOP: u16 = 18;
 const SWIPE_DISTANCE: i32 = 70;
-
-const BUILT_IN_MODES: [NexusMode; 5] =
-    [NexusMode::Sysinfo, NexusMode::Clock, NexusMode::Media, NexusMode::Gaming, NexusMode::Call];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Swipe {
@@ -52,24 +50,54 @@ impl Contact {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Screen {
     pub mode: NexusMode,
+    pub button_screen: usize,
     pub page: usize,
 }
 
 impl Screen {
-    pub fn swipe(&mut self, pages: usize, direction: Swipe) {
-        let built_in = BUILT_IN_MODES.iter().position(|&mode| mode == self.mode);
-        let current = built_in.map_or(self.page, |index| pages + index);
-        let total = pages + BUILT_IN_MODES.len();
+    pub fn current(self) -> NexusScreen {
+        NexusScreen::from_mode(self.mode, self.button_screen)
+    }
+
+    pub fn select(&mut self, screen: NexusScreen) {
+        self.mode = screen.mode();
+        if let NexusScreen::Custom(index) = screen {
+            self.button_screen = index;
+        }
+        self.page = 0;
+    }
+
+    pub fn reconcile(&mut self, config: &NexusConfig) {
+        if !config.is_visible(self.current())
+            && let Some(screen) = config.visible_screens().next()
+        {
+            self.select(screen);
+        }
+        if let NexusScreen::Custom(index) = self.current() {
+            self.page = self.page.min(config.button_screens[index].pages.len() - 1);
+        }
+    }
+
+    pub fn change_page(&mut self, config: &NexusConfig, which: &str) -> Result<()> {
+        let NexusScreen::Custom(index) = self.current() else { return Ok(()) };
+        self.page = config.button_screens[index]
+            .page_target(self.page, which)
+            .context("page must be next, prev or a number")?;
+        Ok(())
+    }
+
+    pub fn swipe(&mut self, config: &NexusConfig, direction: Swipe) {
+        let screens: Vec<_> = config.visible_screens().collect();
+        let Some(current) = screens.iter().position(|&screen| screen == self.current()) else { return };
+        let total = screens.len();
+        if total == 1 {
+            return;
+        }
         let next = match direction {
             Swipe::Left => (current + 1) % total,
             Swipe::Right => (current + total - 1) % total,
         };
-        if next < pages {
-            self.mode = NexusMode::Buttons;
-            self.page = next;
-        } else {
-            self.mode = BUILT_IN_MODES[next - pages];
-        }
+        self.select(screens[next]);
     }
 }
 
@@ -104,26 +132,66 @@ mod tests {
 
     #[test]
     fn swipes_wrap_through_button_pages_and_built_in_screens_in_both_directions() {
+        let config = NexusConfig::default();
         let mut screen = Screen::default();
-        for (mode, page) in [
-            (NexusMode::Buttons, 1),
-            (NexusMode::Sysinfo, 1),
-            (NexusMode::Clock, 1),
-            (NexusMode::Media, 1),
-            (NexusMode::Gaming, 1),
-            (NexusMode::Call, 1),
-            (NexusMode::Buttons, 0),
-        ] {
-            screen.swipe(2, Swipe::Left);
-            assert_eq!(screen, Screen { mode, page });
+        for mode in NexusMode::BUILT_IN_SCREENS.into_iter().chain([NexusMode::Buttons]) {
+            screen.swipe(&config, Swipe::Left);
+            assert_eq!(screen, Screen { mode, ..Default::default() });
         }
-        for mode in BUILT_IN_MODES.into_iter().rev() {
-            screen.swipe(2, Swipe::Right);
+        for mode in NexusMode::BUILT_IN_SCREENS.into_iter().rev() {
+            screen.swipe(&config, Swipe::Right);
             assert_eq!(screen.mode, mode);
         }
-        screen.swipe(2, Swipe::Right);
-        assert_eq!(screen, Screen { mode: NexusMode::Buttons, page: 1 });
-        screen.swipe(2, Swipe::Right);
+        screen.swipe(&config, Swipe::Right);
+        assert_eq!(screen, Screen::default());
+    }
+
+    #[test]
+    fn page_buttons_stay_inside_the_screen_and_swipes_skip_its_other_pages() {
+        let mut config = NexusConfig::default();
+        config.button_screens.push(config.button_screens[0].clone());
+        let mut screen = Screen::default();
+        screen.change_page(&config, "next").unwrap();
+        assert_eq!(screen.current(), NexusScreen::Custom(0));
+        assert_eq!(screen.page, 1);
+        screen.change_page(&config, "next").unwrap();
+        assert_eq!(screen.page, 0);
+        screen.change_page(&config, "prev").unwrap();
+        assert_eq!(screen.page, 1);
+        screen.swipe(&config, Swipe::Left);
+        assert_eq!(screen.current(), NexusScreen::Custom(1));
+        assert_eq!(screen.page, 0);
+    }
+
+    #[test]
+    fn navigation_skips_hidden_screens_and_recovers_if_the_current_screen_is_hidden() {
+        let mut config = NexusConfig::default();
+        config.button_screens.push(config.button_screens[0].clone());
+        config.set_visible(NexusScreen::Custom(1), false);
+        config.set_visible(NexusScreen::BuiltIn(NexusMode::Clock), false);
+        let mut screen = Screen::default();
+        screen.swipe(&config, Swipe::Left);
+        assert_eq!(screen.mode, NexusMode::Sysinfo);
+        screen.swipe(&config, Swipe::Left);
+        assert_eq!(screen.mode, NexusMode::Media);
+        screen.swipe(&config, Swipe::Right);
+        assert_eq!(screen.mode, NexusMode::Sysinfo);
+        config.set_visible(screen.current(), false);
+        screen.reconcile(&config);
+        assert_eq!(screen, Screen::default());
+    }
+
+    #[test]
+    fn one_visible_screen_stays_available_and_can_be_swiped_in_either_direction() {
+        let mut config = NexusConfig::default();
+        let screens: Vec<_> = config.screens().collect();
+        for screen in screens.into_iter().rev() {
+            config.set_visible(screen, false);
+        }
+        assert_eq!(config.visible_screens().collect::<Vec<_>>(), [NexusScreen::Custom(0)]);
+        let mut screen = Screen::default();
+        screen.swipe(&config, Swipe::Left);
+        screen.swipe(&config, Swipe::Right);
         assert_eq!(screen, Screen::default());
     }
 }
