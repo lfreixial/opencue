@@ -19,7 +19,9 @@ the Elite LCD pump screen (including GIFs) and iCUE NEXUS touch shortcuts.
 - **iCUE NEXUS**: pages of touch buttons that press key combos or media keys, run commands, open URLs, type
   text, switch profiles or change the LCD screen. Also system-info, clock and **now playing** modes: the
   current track from Spotify or any other MPRIS player (browsers, VLC, mpv, ...) with cover art, a progress
-  bar and touch controls. Music players are preferred over videos; tap the track info to switch players.
+  bar and touch controls. Swipe left for the next screen or right for the previous one to cycle through
+  your button pages and the built-in screens. Tap the track info to switch players.
+  Music players are preferred over videos.
 - **Game stats on the Nexus**: pick up to 6 of FPS, frame time, 1% and 0.1% lows, 99th percentile frame time,
   stutters, GPU temperature / hotspot / memory temperature, GPU load / power / clock, VRAM, CPU temperature and
   load, and liquid temperature. FPS comes from MangoHud (one click in the app sets it up).
