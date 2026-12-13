@@ -63,7 +63,7 @@ install -d "$HOME/.local/share/applications"
 sed "s|^Exec=opencue-gui$|Exec=$HOME/.local/bin/opencue-gui|" data/opencue.desktop \
     > "$HOME/.local/share/applications/opencue.desktop"
 chmod 644 "$HOME/.local/share/applications/opencue.desktop"
-# Open the app minimized at login. Left alone if it exists, since the app's Settings change it.
+# Start the app in the tray at login. Preserve entries managed by the app's Settings.
 if [[ ! -e "$HOME/.config/autostart/opencue.desktop" ]]; then
     install -d "$HOME/.config/autostart"
     sed "s|^Exec=opencue-gui|Exec=$HOME/.local/bin/opencue-gui|" data/opencue-autostart.desktop \

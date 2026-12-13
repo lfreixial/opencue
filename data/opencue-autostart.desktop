@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=OpenCUE
-Comment=Open OpenCUE at login
-Exec=opencue-gui --minimized
+Comment=Start OpenCUE at login
+Exec=opencue-gui --tray
 Icon=opencue
 Terminal=false
 NoDisplay=true

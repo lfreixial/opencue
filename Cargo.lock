@@ -3411,6 +3411,7 @@ dependencies = [
  "anyhow",
  "env_logger",
  "image",
+ "ksni",
  "log",
  "opencue-core",
  "rfd",
