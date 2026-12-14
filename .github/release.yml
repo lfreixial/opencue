@@ -1,0 +1,10 @@
+# How GitHub writes a release's notes (the Release workflow, the "Generate release notes" button
+# and the preview in "Prepare release" PRs all use this).
+changelog:
+  exclude:
+    # The version bump PR that "Prepare release" opens is the release itself, not a change in it.
+    authors:
+      - github-actions[bot]
+    # Housekeeping that users don't need to read about, such as AUR package bumps.
+    labels:
+      - skip-release-notes
