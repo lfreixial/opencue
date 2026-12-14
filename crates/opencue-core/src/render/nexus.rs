@@ -8,7 +8,7 @@ use image::imageops::FilterType;
 use super::{Fonts, blend, fill_rect, fmt_temp, fonts, local_time, solid};
 use crate::config::{Action, DISCORD_ACTIONS, GameMetric, NexusConfig, NexusMode, NexusScreen, parse_color};
 use crate::devices::nexus::{HEIGHT, WIDTH};
-use crate::telemetry::{DiscordState, NowPlaying, Telemetry};
+use crate::telemetry::{Agent, AgentStatus, AgentsState, DiscordState, NowPlaying, Telemetry, UsageProvider, unix_ms};
 
 const GAP: i32 = 4;
 const PAGE_DOT_STEP: i32 = 11;
@@ -141,6 +141,7 @@ pub fn render(
         NexusScreen::BuiltIn(NexusMode::Media) => media(&mut img, f, t.now_playing.as_ref(), pressed),
         NexusScreen::BuiltIn(NexusMode::Gaming) => gaming(&mut img, f, &cfg.game_metrics, t, fahrenheit),
         NexusScreen::BuiltIn(NexusMode::Call) => call(&mut img, f, &t.discord, pressed),
+        NexusScreen::BuiltIn(NexusMode::Agents) => agents(&mut img, f, &t.agents, pressed),
         NexusScreen::BuiltIn(NexusMode::Buttons) => {}
     }
     if let Some(index) = cfg.visible_screens().position(|visible| visible == screen) {
@@ -383,6 +384,206 @@ fn call(img: &mut RgbaImage, f: &Fonts, d: &DiscordState, pressed: Option<usize>
     }
 }
 
+const USAGE_W: i32 = 222;
+const USAGE_X0: i32 = WIDTH as i32 - GAP - USAGE_W;
+const AGENT_MIN_W: i32 = 96;
+const AGENTS_Y0: i32 = 3;
+const AGENTS_Y1: i32 = PAGE_DOTS_Y - 2;
+const GREEN: [u8; 3] = [70, 210, 120];
+
+/// One tile of the agents screen: an agent, or a "+N more" tile standing for the rest.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentTile<'a> {
+    pub x0: i32,
+    pub x1: i32,
+    /// `None` for the "+N more" tile.
+    pub agent: Option<&'a Agent>,
+    /// The agents a "+N more" tile stands for.
+    pub more: Vec<&'a Agent>,
+}
+
+/// The agents screen's tiles, left to right. Agents keep herdr's order while they all fit, so a
+/// tile stays where it was; otherwise the ones that need attention come first.
+pub fn agent_tiles(state: &AgentsState) -> Vec<AgentTile<'_>> {
+    let x1 = if state.usage.is_empty() { WIDTH as i32 - GAP } else { USAGE_X0 - 2 * GAP };
+    let fits = (x1 / (AGENT_MIN_W + GAP)).max(1) as usize;
+    let mut agents: Vec<&Agent> = state.agents.iter().collect();
+    let more = if agents.len() > fits {
+        agents.sort_by_key(|a| a.status);
+        agents.split_off(fits - 1)
+    } else {
+        Vec::new()
+    };
+    let n = agents.len() + usize::from(!more.is_empty());
+    let w = (x1 - GAP - GAP * (n as i32 - 1)) / n.max(1) as i32;
+    let x = |i: usize| GAP + i as i32 * (w + GAP);
+    let mut tiles: Vec<AgentTile> = agents
+        .into_iter()
+        .enumerate()
+        .map(|(i, agent)| AgentTile { x0: x(i), x1: x(i) + w, agent: Some(agent), more: Vec::new() })
+        .collect();
+    if !more.is_empty() {
+        tiles.push(AgentTile { x0: x(n - 1), x1: x(n - 1) + w, agent: None, more });
+    }
+    tiles
+}
+
+/// Which agents screen tile a touch at `x` hits.
+pub fn agent_control_at(x: u16, state: &AgentsState) -> Option<usize> {
+    let x = x as i32;
+    let tiles = agent_tiles(state);
+    if x >= tiles.last()?.x1 + GAP {
+        return None;
+    }
+    tiles.iter().position(|t| x < t.x1 + GAP / 2).or(Some(tiles.len() - 1))
+}
+
+fn status_color(s: AgentStatus) -> [u8; 3] {
+    match s {
+        AgentStatus::Blocked => AMBER,
+        AgentStatus::Done => GREEN,
+        AgentStatus::Working => ACCENT,
+        AgentStatus::Idle => DIM,
+    }
+}
+
+fn status_background(s: AgentStatus) -> [u8; 3] {
+    match s {
+        AgentStatus::Blocked => [74, 46, 0],
+        AgentStatus::Done => [12, 52, 30],
+        AgentStatus::Working => [0, 38, 54],
+        AgentStatus::Idle => BUTTON,
+    }
+}
+
+/// "Claude" for "claude-code", and so on.
+fn app_name(app: &str) -> String {
+    match app {
+        "claude-code" | "claude" => "Claude".into(),
+        "codex" => "Codex".into(),
+        "" => "Agent".into(),
+        other => {
+            let mut c = other.chars();
+            c.next().map(|first| first.to_uppercase().chain(c).collect()).unwrap_or_default()
+        }
+    }
+}
+
+fn dot(img: &mut RgbaImage, cx: i32, cy: i32, r: i32, c: [u8; 3]) {
+    rounded_rect(img, cx - r, cy - r, cx + r, cy + r, r as f32, c);
+}
+
+fn agents(img: &mut RgbaImage, f: &Fonts, state: &AgentsState, pressed: Option<usize>) {
+    if !state.usage.is_empty() {
+        usage(img, f, &state.usage);
+    }
+    let tiles = agent_tiles(state);
+    if tiles.is_empty() {
+        let x1 = if state.usage.is_empty() { WIDTH as i32 - GAP } else { USAGE_X0 - 2 * GAP };
+        let cx = (GAP + x1) as f32 / 2.0;
+        let (title, hint) = if state.status.is_empty() {
+            ("No agents running", "Start one in herdr")
+        } else {
+            (state.status.as_str(), "Agents from herdr show up here")
+        };
+        f.draw_centered(img, &ellipsize(f, title, 15.0, (x1 - GAP) as f32), 15.0, cx, 16.0, DIM);
+        f.draw_centered(img, hint, 10.0, cx, 33.0, [90, 90, 105]);
+        return;
+    }
+    // Working agents' dots pulse.
+    let pulse = (unix_ms() / 500).is_multiple_of(2);
+    for (i, tile) in tiles.iter().enumerate() {
+        let w = (tile.x1 - tile.x0) as f32;
+        let (title, status, detail) = match tile.agent {
+            Some(a) => (a.name.clone(), a.status, String::new()),
+            None => {
+                let status = tile.more.iter().map(|a| a.status).min().unwrap_or_default();
+                let count = tile.more.iter().filter(|a| a.status == status).count();
+                let label = match status {
+                    AgentStatus::Idle => "idle".into(),
+                    s => s.label().to_lowercase(),
+                };
+                (format!("+{} more", tile.more.len()), status, format!("{count} {label}"))
+            }
+        };
+        let mut bg = status_background(status);
+        if pressed == Some(i) {
+            bg = bg.map(|v| v.saturating_add(50));
+        }
+        rounded_rect(img, tile.x0, AGENTS_Y0, tile.x1, AGENTS_Y1, 7.0, bg);
+        let color = status_color(status);
+        let x = tile.x0 as f32 + 8.0;
+        if tile.agent.is_some() {
+            let lit = status != AgentStatus::Working || pulse;
+            dot(img, tile.x0 + 11, 14, 4, if lit { color } else { color.map(|v| v / 3) });
+            let tx = tile.x0 as f32 + 20.0;
+            f.draw(img, &ellipsize(f, &title, 13.0, w - 26.0), 13.0, tx, 19.0, TEXT);
+        } else {
+            f.draw(img, &ellipsize(f, &title, 13.0, w - 14.0), 13.0, x, 19.0, TEXT);
+        }
+        let label = status.label();
+        let label_w = f.text_width(label, 11.0);
+        if let Some(a) = tile.agent {
+            f.draw(img, label, 11.0, x, 35.0, color);
+            // The app and machine, or as much as fits whole: the machine matters more.
+            let app = app_name(&a.app);
+            let details = match &a.machine {
+                Some(m) => vec![format!("· {app} @ {m}"), format!("@ {m}")],
+                None => vec![format!("· {app}")],
+            };
+            let rest = w - 16.0 - label_w - 5.0;
+            if let Some(d) = details.iter().find(|d| f.text_width(d, 10.0) <= rest) {
+                f.draw(img, d, 10.0, x + label_w + 5.0, 35.0, DIM);
+            }
+        } else {
+            f.draw(img, &ellipsize(f, &detail, 11.0, w - 14.0), 11.0, x, 35.0, color);
+        }
+    }
+}
+
+/// Plan limits, one row per provider: each window's share left, as a bar and a number.
+fn usage(img: &mut RgbaImage, f: &Fonts, providers: &[UsageProvider]) {
+    fill_rect(img, USAGE_X0 - GAP - 1, 8, 1, HEIGHT as i32 - 16, [40, 40, 52]);
+    let providers = &providers[..providers.len().min(2)];
+    let rows: &[f32] = if providers.len() == 1 { &[22.0] } else { &[13.0, 32.0] };
+    const NAME_W: i32 = 48;
+    let cell_w = (USAGE_W - NAME_W) / 2;
+    for (p, &cy) in providers.iter().zip(rows) {
+        let x0 = USAGE_X0 + 2;
+        let baseline = cy + 4.0;
+        f.draw(img, &ellipsize(f, &p.name, 11.0, (NAME_W - 4) as f32), 11.0, x0 as f32, baseline, ACCENT);
+        if p.windows.is_empty() {
+            let msg = p.error.as_deref().unwrap_or("No limits");
+            let w = (USAGE_W - NAME_W - 2) as f32;
+            f.draw(img, &ellipsize(f, msg, 10.0, w), 10.0, (x0 + NAME_W) as f32, baseline, DIM);
+            continue;
+        }
+        for (j, win) in p.windows.iter().take(2).enumerate() {
+            let cx0 = x0 + NAME_W + j as i32 * cell_w;
+            f.draw(img, &win.label, 9.0, cx0 as f32, baseline - 1.0, DIM);
+            let used = win.used_percent;
+            let color = if p.stale {
+                DIM
+            } else if used >= 90.0 {
+                RED
+            } else if used >= 70.0 {
+                AMBER
+            } else {
+                GREEN
+            };
+            let (bx0, bx1) = (cx0 + 17, cx0 + 47);
+            let by = cy as i32 - 2;
+            rounded_rect(img, bx0, by, bx1, by + 4, 2.0, [55, 55, 70]);
+            let fill = ((bx1 - bx0) as f32 * win.left_percent() / 100.0).round() as i32;
+            if fill > 0 {
+                rounded_rect(img, bx0, by, bx0 + fill, by + 4, 2.0, color);
+            }
+            let text = format!("{:.0}%", win.left_percent());
+            f.draw(img, &text, 11.0, (bx1 + 4) as f32, baseline, if p.stale { DIM } else { TEXT });
+        }
+    }
+}
+
 /// "3:07" or "1:02:45".
 fn fmt_duration(us: u64) -> String {
     let s = us / 1_000_000;
@@ -473,12 +674,14 @@ mod tests {
             NexusScreen::BuiltIn(NexusMode::Media),
             NexusScreen::BuiltIn(NexusMode::Gaming),
             NexusScreen::BuiltIn(NexusMode::Call),
+            NexusScreen::BuiltIn(NexusMode::Agents),
         ];
+        let first = WIDTH as i32 / 2 - (screens.len() as i32 - 1) * PAGE_DOT_STEP / 2;
         for (active, screen) in screens.into_iter().enumerate() {
             let img = render(&cfg, screen, 0, None, &Telemetry::default(), false);
             let row = HEIGHT - 3;
             for index in 0..screens.len() {
-                let x = WIDTH / 2 - 33 + index as u32 * 11;
+                let x = (first + index as i32 * PAGE_DOT_STEP) as u32;
                 let expected = if index == active { ACCENT } else { PAGE_DOT_DIM };
                 assert_eq!(img.get_pixel(x, row).0[..3], expected, "{screen:?}, dot {index}");
             }
@@ -493,7 +696,9 @@ mod tests {
         cfg.set_visible(NexusScreen::BuiltIn(NexusMode::Clock), false);
         let img = render(&cfg, NexusScreen::BuiltIn(NexusMode::Media), 0, None, &Telemetry::default(), false);
         let row = HEIGHT - 3;
-        assert_eq!(img.get_pixel(WIDTH / 2, row).0[..3], ACCENT);
+        // Media is the third of six visible screens.
+        let media = WIDTH as i32 / 2 - 5 * PAGE_DOT_STEP / 2 + 2 * PAGE_DOT_STEP;
+        assert_eq!(img.get_pixel(media as u32, row).0[..3], ACCENT);
         assert_eq!(
             (1..WIDTH)
                 .filter(|&x| {
@@ -501,7 +706,7 @@ mod tests {
                     pixel[..3] == PAGE_DOT_DIM && img.get_pixel(x - 1, row).0[..3] != PAGE_DOT_DIM
                 })
                 .count(),
-            4
+            5
         );
     }
 
@@ -582,6 +787,74 @@ mod tests {
         render(&cfg, NexusScreen::BuiltIn(NexusMode::Call), 0, Some(0), &t, false);
         assert!(discord_active(&t.discord, "mute"));
         assert!(!discord_active(&t.discord, "deafen"));
+    }
+
+    fn agent(terminal: &str, status: AgentStatus) -> Agent {
+        Agent { terminal: terminal.into(), name: terminal.into(), app: "codex".into(), machine: None, status }
+    }
+
+    fn usage_provider() -> UsageProvider {
+        UsageProvider {
+            name: "Claude".into(),
+            windows: vec![
+                crate::telemetry::UsageWindow { label: "5h".into(), used_percent: 4.0, resets_at: None },
+                crate::telemetry::UsageWindow { label: "Wk".into(), used_percent: 93.0, resets_at: None },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn agent_tiles_keep_order_when_they_fit_and_put_attention_first_when_not() {
+        let mut state = AgentsState {
+            agents: vec![agent("t1", AgentStatus::Idle), agent("t2", AgentStatus::Blocked)],
+            usage: vec![usage_provider()],
+            ..Default::default()
+        };
+        let tiles = agent_tiles(&state);
+        assert_eq!(tiles.iter().map(|t| t.agent.unwrap().terminal.as_str()).collect::<Vec<_>>(), ["t1", "t2"]);
+        assert!(tiles.last().unwrap().x1 < USAGE_X0);
+        assert_eq!(agent_control_at(0, &state), Some(0));
+        assert_eq!(agent_control_at(tiles[1].x0 as u16 + 5, &state), Some(1));
+        assert_eq!(agent_control_at(630, &state), None);
+
+        state.agents = (0..9)
+            .map(|i| agent(&format!("t{i}"), if i == 7 { AgentStatus::Blocked } else { AgentStatus::Idle }))
+            .collect();
+        let tiles = agent_tiles(&state);
+        assert_eq!(tiles.len(), 4);
+        assert_eq!(tiles[0].agent.unwrap().terminal, "t7");
+        assert!(tiles[3].agent.is_none());
+        assert_eq!(tiles[3].more.len(), 6);
+
+        state.usage.clear();
+        assert!(agent_tiles(&state).len() > 4);
+        assert_eq!(agent_control_at(639, &state), Some(agent_tiles(&state).len() - 1));
+    }
+
+    #[test]
+    fn agents_screen_renders_every_state() {
+        let cfg = NexusConfig::default();
+        let screen = NexusScreen::BuiltIn(NexusMode::Agents);
+        let mut t = Telemetry::default();
+        render(&cfg, screen, 0, None, &t, false);
+        t.agents.status = "herdr isn't running".into();
+        t.agents.usage = vec![
+            usage_provider(),
+            UsageProvider { name: "Codex".into(), error: Some("Log in".into()), ..Default::default() },
+        ];
+        render(&cfg, screen, 0, None, &t, false);
+        for n in [1, 3, 4, 12] {
+            t.agents.agents = (0..n)
+                .map(|i| Agent {
+                    machine: (i == 1).then(|| "server".into()),
+                    ..agent(&format!("a-very-long-agent-name-{i}"), [AgentStatus::Working, AgentStatus::Done][i % 2])
+                })
+                .collect();
+            render(&cfg, screen, 0, Some(0), &t, false);
+        }
+        assert_eq!(app_name("claude-code"), "Claude");
+        assert_eq!(app_name("pi"), "Pi");
     }
 
     #[test]

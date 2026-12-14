@@ -44,6 +44,8 @@ pub enum Request {
     AmbilightStop,
     /// Fetch a new preview only when its sequence has changed. Ordinary telemetry has no pixels.
     AmbilightPreview(u64),
+    /// Show a herdr agent (its terminal address) in herdr's window, or just bring the window up.
+    ShowAgent(Option<String>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

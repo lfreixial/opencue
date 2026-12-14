@@ -1,6 +1,7 @@
 //! `opencue` - daemon and command-line interface.
 
 mod actions;
+mod agents;
 mod daemon;
 mod discord;
 mod media;

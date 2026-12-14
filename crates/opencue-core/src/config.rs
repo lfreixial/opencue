@@ -450,11 +450,14 @@ pub enum NexusMode {
     Gaming,
     /// Discord call controls: mute, deafen, camera, screen share, leave.
     Call,
+    /// Coding agents from herdr (working, needs you, done, idle) and AI plan usage.
+    Agents,
 }
 
 impl NexusMode {
     /// Swipe order after the custom button screens.
-    pub const BUILT_IN_SCREENS: [Self; 5] = [Self::Sysinfo, Self::Clock, Self::Media, Self::Gaming, Self::Call];
+    pub const BUILT_IN_SCREENS: [Self; 6] =
+        [Self::Sysinfo, Self::Clock, Self::Media, Self::Gaming, Self::Call, Self::Agents];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

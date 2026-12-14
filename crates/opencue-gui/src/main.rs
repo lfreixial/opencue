@@ -397,9 +397,36 @@ fn sync_dashboard(ui: &AppWindow) {
             (false, _) => d.status.clone(),
         }));
         ui.set_discord_has_app(opencue_core::discord::load_credentials().is_some());
+        ui.set_agents_status(ss(agents_summary(app.connected, &t.agents)));
     });
     sync_zones(ui);
     sync_ambilight(ui);
+}
+
+/// One line about the agents screen for the app: what herdr reported, or why nothing is shown.
+fn agents_summary(connected: bool, a: &opencue_core::telemetry::AgentsState) -> String {
+    use opencue_core::telemetry::AgentStatus;
+    if !connected {
+        return "OpenCUE service is not running".into();
+    }
+    if !a.status.is_empty() {
+        return a.status.clone();
+    }
+    if a.agents.is_empty() {
+        return if a.usage.is_empty() {
+            "Updates while the NEXUS shows this screen".into()
+        } else {
+            "No agents running in herdr".into()
+        };
+    }
+    let mut parts = vec![format!("{} agent{}", a.agents.len(), if a.agents.len() == 1 { "" } else { "s" })];
+    for s in [AgentStatus::Blocked, AgentStatus::Done, AgentStatus::Working] {
+        let n = a.agents.iter().filter(|x| x.status == s).count();
+        if n > 0 {
+            parts.push(format!("{n} {}", s.label().to_lowercase()));
+        }
+    }
+    parts.join(" · ")
 }
 
 /// Lighting zones follow what the daemon discovered. Linked Strimer cables are one zone.
@@ -738,6 +765,7 @@ fn sync_nexus(ui: &AppWindow) {
                         NexusMode::Media => "Now playing",
                         NexusMode::Gaming => "Game stats",
                         NexusMode::Call => "Call",
+                        NexusMode::Agents => "AI agents",
                     },
                 };
                 let shown = nx.is_visible(screen);
@@ -1914,6 +1942,16 @@ fn create_gui(args: &[String], screenshot: Option<(String, String)>, has_tray: b
                     let _ = app.tx.send(Request::RunAction(Action::Discord(DISCORD_ACTIONS[i].0.into())));
                 });
             }
+            return;
+        }
+        if ui.get_nexus_mode() == 6 {
+            // Same as touching the strip: show that agent in herdr.
+            with_app(|app| {
+                let tiles = render::nexus::agent_tiles(&app.tel.agents);
+                if let Some(tile) = render::nexus::agent_control_at(x, &app.tel.agents).and_then(|i| tiles.get(i)) {
+                    let _ = app.tx.send(Request::ShowAgent(tile.agent.map(|a| a.terminal.clone())));
+                }
+            });
             return;
         }
         if ui.get_nexus_mode() != 0 {

@@ -62,6 +62,86 @@ pub struct Telemetry {
     pub discord: DiscordState,
     #[serde(default)]
     pub ambilight: crate::ambilight::CaptureState,
+    /// Coding agents from herdr and AI plan usage (only tracked while the Nexus shows them).
+    #[serde(default)]
+    pub agents: AgentsState,
+}
+
+/// What the Nexus AI agents screen shows.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentsState {
+    /// Why no agents are listed ("herdr isn't running", ...); empty when herdr answered.
+    pub status: String,
+    pub agents: Vec<Agent>,
+    /// Plan limits of the AI providers the user is logged in to.
+    pub usage: Vec<UsageProvider>,
+}
+
+/// One coding agent running in a herdr terminal.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Agent {
+    /// herdr's terminal address ("t5"), used to show it.
+    pub terminal: String,
+    /// The pane's name, or the space it is in.
+    pub name: String,
+    /// The program, e.g. "claude-code" or "codex".
+    pub app: String,
+    /// The machine it runs on, when it is not this computer.
+    pub machine: Option<String>,
+    pub status: AgentStatus,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatus {
+    /// Waiting for the person: a question or a permission prompt.
+    Blocked,
+    /// Finished while nobody was looking.
+    Done,
+    Working,
+    #[default]
+    Idle,
+}
+
+impl AgentStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentStatus::Blocked => "Needs you",
+            AgentStatus::Done => "Done",
+            AgentStatus::Working => "Working",
+            AgentStatus::Idle => "Idle",
+        }
+    }
+}
+
+/// An AI provider's plan limits, e.g. Claude's 5-hour session and weekly limit.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageProvider {
+    pub name: String,
+    pub windows: Vec<UsageWindow>,
+    /// The last refresh failed and these are older numbers.
+    pub stale: bool,
+    /// Why the last refresh failed.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageWindow {
+    /// Short label for the strip: "5h", "Wk".
+    pub label: String,
+    pub used_percent: f32,
+    /// Unix time in seconds.
+    pub resets_at: Option<u64>,
+}
+
+impl UsageWindow {
+    pub fn left_percent(&self) -> f32 {
+        (100.0 - self.used_percent).clamp(0.0, 100.0)
+    }
 }
 
 /// Discord connection and call state.

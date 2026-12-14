@@ -32,7 +32,7 @@ use opencue_core::render;
 use opencue_core::sensors::{SensorReader, SystemSensors};
 use opencue_core::telemetry::{ChannelState, DeviceState, LightingZone, Telemetry};
 
-use crate::{actions, discord, media};
+use crate::{actions, agents, discord, media};
 
 #[path = "capture.rs"]
 mod capture;
@@ -594,7 +594,8 @@ fn nexus_loop(sh: &Arc<Shared>, nexus: &Nexus, touches: &mpsc::Receiver<Touch>) 
             let img = render::nexus::render(nx, screen.current(), screen.page, pressed, &t, cfg.settings.fahrenheit);
             nexus.write_rgba(img.as_raw())?;
             // The progress bar moves, and track changes should show up quickly.
-            let live = matches!(screen.mode, NexusMode::Media | NexusMode::Gaming | NexusMode::Call);
+            let live =
+                matches!(screen.mode, NexusMode::Media | NexusMode::Gaming | NexusMode::Call | NexusMode::Agents);
             let every = if live { Duration::from_millis(500) } else { Duration::from_secs(1) };
             next_render = Instant::now() + every;
         }
@@ -611,7 +612,7 @@ fn nexus_loop(sh: &Arc<Shared>, nexus: &Nexus, touches: &mpsc::Receiver<Touch>) 
                         }
                     } else {
                         contact = Some((Contact::new(ev.x), screen, rev));
-                        pressed = nexus_control_at(nx, screen, ev.x);
+                        pressed = nexus_control_at(sh, nx, screen, ev.x);
                         if pressed.is_some() {
                             next_render = Instant::now();
                         }
@@ -641,8 +642,9 @@ fn nexus_loop(sh: &Arc<Shared>, nexus: &Nexus, touches: &mpsc::Receiver<Touch>) 
     Ok(())
 }
 
-fn nexus_control_at(nx: &NexusConfig, screen: Screen, x: u16) -> Option<usize> {
+fn nexus_control_at(sh: &Shared, nx: &NexusConfig, screen: Screen, x: u16) -> Option<usize> {
     match screen.mode {
+        NexusMode::Agents => sh.telemetry(|t| render::nexus::agent_control_at(x, &t.agents)),
         NexusMode::Buttons => render::nexus::button_at(x, nx.page(screen.button_screen, screen.page)?.buttons.len()),
         NexusMode::Media => render::nexus::media_control_at(x),
         NexusMode::Call => render::nexus::call_control_at(x),
@@ -651,8 +653,17 @@ fn nexus_control_at(nx: &NexusConfig, screen: Screen, x: u16) -> Option<usize> {
 }
 
 fn nexus_tap(sh: &Arc<Shared>, nx: &NexusConfig, screen: Screen, x: u16) {
-    let control = nexus_control_at(nx, screen, x);
+    let control = nexus_control_at(sh, nx, screen, x);
     match (screen.mode, control) {
+        (NexusMode::Agents, Some(i)) => {
+            let terminal = sh.telemetry(|t| {
+                render::nexus::agent_tiles(&t.agents).get(i).map(|tile| tile.agent.map(|a| a.terminal.clone()))
+            });
+            if let Some(terminal) = terminal {
+                log::info!("Nexus: show agent {terminal:?} in herdr (touch x={x})");
+                show_agent(terminal);
+            }
+        }
         (NexusMode::Call, Some(i)) => {
             let cmd = opencue_core::config::DISCORD_ACTIONS[i].0;
             log::info!("Nexus: Discord '{cmd}' (touch x={x})");
@@ -932,6 +943,106 @@ fn run_game_stats(sh: &Shared) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// AI agents (herdr) and plan usage
+
+/// How long to wait before following herdr again after it stopped or couldn't be reached.
+const HERDR_RETRY: Duration = Duration::from_secs(3);
+/// No line from herdr for this long, heartbeats included, and the stream is started again.
+const HERDR_SILENCE: Duration = Duration::from_secs(40);
+const USAGE_REFRESH: Duration = Duration::from_secs(5 * 60);
+const USAGE_RETRY: Duration = Duration::from_secs(60);
+
+fn show_agent(terminal: Option<String>) {
+    thread::spawn(move || {
+        if let Err(e) = agents::show(terminal.as_deref()) {
+            log::warn!("cannot show agent {terminal:?} in herdr: {e:#}");
+        }
+    });
+}
+
+/// Follows herdr's agents while the Nexus shows them, through herdr's event stream: a status
+/// change reaches the screen as it happens, and nothing runs while herdr is quiet.
+fn run_herdr(sh: &Shared) {
+    let publish = |list: Vec<opencue_core::telemetry::Agent>, status: &str| {
+        sh.telemetry(|t| {
+            if t.agents.agents != list || t.agents.status != status {
+                t.agents.agents = list;
+                t.agents.status = status.into();
+            }
+        });
+    };
+    let mut subscription: Option<agents::Subscription> = None;
+    let mut terminals = agents::Terminals::default();
+    let mut heard = Instant::now();
+    let mut retry_at = Instant::now();
+    let mut tracking = false;
+    while !sh.stopping() {
+        if sh.nexus_screen().mode != NexusMode::Agents {
+            if tracking {
+                subscription = None;
+                publish(Vec::new(), "");
+                tracking = false;
+            }
+            nap(sh, Duration::from_millis(250));
+            continue;
+        }
+        tracking = true;
+        let Some(events) = &subscription else {
+            if Instant::now() >= retry_at {
+                match agents::Subscription::start() {
+                    Ok(started) => {
+                        subscription = Some(started);
+                        terminals = agents::Terminals::default();
+                        heard = Instant::now();
+                    }
+                    Err(status) => {
+                        publish(Vec::new(), &status);
+                        retry_at = Instant::now() + HERDR_RETRY;
+                    }
+                }
+            } else {
+                nap(sh, Duration::from_millis(250));
+            }
+            continue;
+        };
+        match events.lines.recv_timeout(Duration::from_millis(250)) {
+            Ok(line) => {
+                heard = Instant::now();
+                match terminals.apply(&line) {
+                    agents::Update::Changed => publish(terminals.agents(), ""),
+                    agents::Update::Unchanged => {}
+                    agents::Update::Resubscribe => subscription = None,
+                }
+            }
+            // herdr sends a heartbeat every 15 s: a longer silence means the stream is stuck.
+            Err(RecvTimeoutError::Timeout) if heard.elapsed() > HERDR_SILENCE => subscription = None,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                subscription = None;
+                publish(Vec::new(), "herdr isn't running");
+                retry_at = Instant::now() + HERDR_RETRY;
+            }
+        }
+    }
+}
+
+/// Refreshes plan usage every few minutes while the Nexus shows the agents screen. The last
+/// numbers stay on screen between refreshes and while a refresh fails.
+fn run_usage(sh: &Shared) {
+    let mut next: Option<Instant> = None;
+    while !sh.stopping() {
+        if sh.nexus_screen().mode == NexusMode::Agents && next.is_none_or(|at| Instant::now() >= at) {
+            let previous = sh.telemetry(|t| t.agents.usage.clone());
+            let usage = agents::fetch_usage(&previous);
+            let failed = usage.iter().any(|p| p.error.is_some());
+            sh.telemetry(|t| t.agents.usage = usage);
+            next = Some(Instant::now() + if failed { USAGE_RETRY } else { USAGE_REFRESH });
+        }
+        nap(sh, Duration::from_millis(250));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // IPC
 
 fn handle_client(sh: Arc<Shared>, stream: UnixStream) {
@@ -982,6 +1093,10 @@ fn handle_client(sh: Arc<Shared>, stream: UnixStream) {
                 Response::Ok
             }
             Ok(Request::AmbilightPreview(after)) => Response::AmbilightPreview(sh.ambilight_preview(after)),
+            Ok(Request::ShowAgent(terminal)) => {
+                show_agent(terminal);
+                Response::Ok
+            }
             Ok(Request::Rescan) => {
                 sh.rescan.store(true, Ordering::Relaxed);
                 Response::Ok
@@ -1120,6 +1235,17 @@ pub fn run() -> Result<()> {
         })?
     };
 
+    let herdr = {
+        let sh = sh.clone();
+        thread::Builder::new().name("herdr".into()).spawn(move || run_herdr(&sh))?
+    };
+
+    // Not joined on exit: a slow usage request shouldn't hold up shutdown.
+    {
+        let sh = sh.clone();
+        thread::Builder::new().name("usage".into()).spawn(move || run_usage(&sh))?;
+    }
+
     let ambilight = {
         let sh = sh.clone();
         thread::Builder::new().name("ambilight".into()).spawn(move || capture::run(sh, ambilight_rx))?
@@ -1188,6 +1314,7 @@ pub fn run() -> Result<()> {
     let _ = sensors.join();
     let _ = media.join();
     let _ = game_stats.join();
+    let _ = herdr.join();
     let _ = discord.join();
     let _ = ambilight.join();
     let _ = std::fs::remove_file(socket_path());
