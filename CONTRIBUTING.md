@@ -40,3 +40,16 @@ Fan control must fail safe: never let a pump stop, and run at 100% when a temper
 ## Commits
 
 [Conventional Commits](https://www.conventionalcommits.org/): `feat(gui): …`, `fix(core): …`, `docs: …`.
+
+## Releasing
+
+1. **Actions → Prepare release → Run workflow**, choosing **patch** (only fixes), **minor** (new
+   features) or **major** (breaking changes). It opens a `chore(release): X.Y.Z` PR that bumps the
+   version in `Cargo.toml`, the crates' `opencue-core` dependency and `Cargo.lock`
+   (`scripts/bump-version.sh` does the same locally).
+2. **Merge that PR.** *Tag release* then tags the merge commit `vX.Y.Z`, and *Release* builds the
+   Linux binaries and publishes the release with GitHub's notes: the PRs merged since the last
+   release. Edit the notes on the release page if you want.
+
+Pushing a `vX.Y.Z` tag yourself still works too, as long as `Cargo.toml` already has that version.
+To rebuild a release whose build failed, run **Release** by hand with its tag.

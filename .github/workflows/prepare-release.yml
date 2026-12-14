@@ -1,0 +1,69 @@
+name: Prepare release
+
+# Step 1 of a release, run by hand from the Actions tab: bumps the version and opens a PR for it.
+# Merging that PR is step 2: "Tag release" then tags it, and "Release" builds and publishes it.
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "patch: only fixes · minor: new features · major: breaking changes"
+        type: choice
+        options: [minor, patch, major]
+        default: minor
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    env:
+      BUMP: ${{ inputs.bump }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Work out the new version
+        id: version
+        run: scripts/bump-version.sh "$BUMP" --print >> "$GITHUB_OUTPUT"
+      - name: Stop if that release already exists
+        env:
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/v$NEXT" >/dev/null; then
+            echo "::error::v$NEXT is already tagged. Nothing to prepare." >&2
+            exit 1
+          fi
+          if git ls-remote --exit-code --heads origin "release/v$NEXT" >/dev/null; then
+            echo "::error::release/v$NEXT already exists: merge or close its PR first." >&2
+            exit 1
+          fi
+      - name: Bump the version
+        run: scripts/bump-version.sh "$BUMP"
+      - name: Open the release PR
+        env:
+          CURRENT: ${{ steps.version.outputs.current }}
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "release/v$NEXT"
+          git commit -am "chore(release): $NEXT"
+          git push origin "release/v$NEXT"
+          # A preview of the notes GitHub will write for the release: the PRs merged since the last one.
+          notes=$(gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f tag_name="v$NEXT" -f target_commitish=main -f previous_tag_name="v$CURRENT" -q .body)
+          body=$(printf '%s\n' \
+            "Bumps OpenCUE from $CURRENT to **$NEXT**." \
+            "" \
+            "**Merging this releases v$NEXT:** the *Tag release* workflow tags the merge commit, then" \
+            "*Release* builds the Linux binaries and publishes the release with notes like these." \
+            "You can edit the notes on the release page afterwards." \
+            "" \
+            "---" \
+            "" \
+            "$notes")
+          gh pr create --base main --head "release/v$NEXT" --title "chore(release): $NEXT" --body "$body"
