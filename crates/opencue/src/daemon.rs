@@ -949,6 +949,8 @@ fn run_game_stats(sh: &Shared) {
 const HERDR_RETRY: Duration = Duration::from_secs(3);
 /// No line from herdr for this long, heartbeats included, and the stream is started again.
 const HERDR_SILENCE: Duration = Duration::from_secs(40);
+/// How often agents' context windows are read again: they fill during a turn without an event.
+const CONTEXT_REFRESH: Duration = Duration::from_secs(5);
 const USAGE_REFRESH: Duration = Duration::from_secs(5 * 60);
 const USAGE_RETRY: Duration = Duration::from_secs(60);
 
@@ -975,6 +977,7 @@ fn run_herdr(sh: &Shared) {
     let mut terminals = agents::Terminals::default();
     let mut heard = Instant::now();
     let mut retry_at = Instant::now();
+    let mut context_at = Instant::now();
     let mut tracking = false;
     while !sh.stopping() {
         if sh.nexus_screen().mode != NexusMode::Agents {
@@ -994,6 +997,7 @@ fn run_herdr(sh: &Shared) {
                         subscription = Some(started);
                         terminals = agents::Terminals::default();
                         heard = Instant::now();
+                        context_at = Instant::now() + CONTEXT_REFRESH;
                     }
                     Err(status) => {
                         publish(Vec::new(), &status);
@@ -1005,11 +1009,18 @@ fn run_herdr(sh: &Shared) {
             }
             continue;
         };
+        if Instant::now() >= context_at {
+            publish(terminals.agents_with_context(), "");
+            context_at = Instant::now() + CONTEXT_REFRESH;
+        }
         match events.lines.recv_timeout(Duration::from_millis(250)) {
             Ok(line) => {
                 heard = Instant::now();
                 match terminals.apply(&line) {
-                    agents::Update::Changed => publish(terminals.agents(), ""),
+                    agents::Update::Changed => {
+                        publish(terminals.agents_with_context(), "");
+                        context_at = Instant::now() + CONTEXT_REFRESH;
+                    }
                     agents::Update::Unchanged => {}
                     agents::Update::Resubscribe => subscription = None,
                 }

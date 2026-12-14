@@ -2,7 +2,9 @@
 
 use opencue_core::config::{LcdConfig, LcdMode, NexusConfig, NexusMode, NexusScreen};
 use opencue_core::render::{lcd, nexus};
-use opencue_core::telemetry::{Agent, AgentStatus, ChannelState, NowPlaying, Telemetry, UsageProvider, UsageWindow};
+use opencue_core::telemetry::{
+    Agent, AgentStatus, ChannelState, ContextWindow, NowPlaying, Telemetry, UsageProvider, UsageWindow,
+};
 
 fn main() {
     let out = std::path::PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| ".".into()));
@@ -35,6 +37,7 @@ fn main() {
         app: app.into(),
         machine: machine.map(Into::into),
         status,
+        context: (app == "claude-code").then_some(ContextWindow { used: 41_000, size: 1_000_000 }),
     };
     t.agents.agents = vec![
         agent("opencue", "claude-code", None, AgentStatus::Working),
