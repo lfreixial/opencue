@@ -28,6 +28,7 @@ use slint::{
 };
 
 mod screenshot;
+mod tray;
 mod update;
 
 #[cfg(test)]
@@ -91,6 +92,12 @@ struct App {
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static GUI: RefCell<Option<Gui>> = const { RefCell::new(None) };
+}
+
+struct Gui {
+    ui: AppWindow,
+    _timers: [Timer; 3],
 }
 
 fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> T {
@@ -1006,28 +1013,34 @@ fn login_entry() -> std::path::PathBuf {
     config.join("autostart").join("opencue.desktop")
 }
 
-/// Whether the login entry opens the window minimized (the default when there is no entry).
-fn login_entry_minimized() -> bool {
-    std::fs::read_to_string(login_entry())
-        .map_or(true, |text| text.lines().find(|l| l.starts_with("Exec=")).is_none_or(|l| l.contains("--minimized")))
+/// Whether the login entry starts in the tray (the default when there is no entry).
+fn login_entry_starts_in_tray() -> bool {
+    std::fs::read_to_string(login_entry()).map_or(true, |text| {
+        text.lines().find_map(|l| l.strip_prefix("Exec=")).is_none_or(|exec| exec.split_whitespace().any(is_tray_flag))
+    })
 }
 
 /// Write the login entry, or remove it with `None`. It runs the installed binary where there is
 /// one, so starting a build from `target/` doesn't take over login.
-fn set_login_entry(minimized: Option<bool>) {
+fn set_login_entry(start_in_tray: Option<bool>) {
     let path = login_entry();
-    let Some(minimized) = minimized else {
+    let Some(start_in_tray) = start_in_tray else {
         let _ = std::fs::remove_file(&path);
         return;
     };
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let installed = home.join(".local/bin/opencue-gui");
     let exe = if installed.is_file() { installed } else { std::env::current_exe().unwrap_or(installed) };
-    let exec = format!("Exec={}{}", exe.display(), if minimized { " --minimized" } else { "" });
-    let entry = LOGIN_ENTRY.replace("Exec=opencue-gui --minimized", &exec);
+    let exec = format!("Exec={}{}", exe.display(), if start_in_tray { " --tray" } else { "" });
+    let entry = LOGIN_ENTRY.replace("Exec=opencue-gui --tray", &exec);
     if let Err(e) = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&path, entry)) {
         log::warn!("cannot write {}: {e}", path.display());
     }
+}
+
+fn is_tray_flag(arg: &str) -> bool {
+    // Existing login entries use --minimized.
+    matches!(arg, "--tray" | "--minimized")
 }
 
 // ------------------------------------------------------------------------------- one window
@@ -1069,22 +1082,36 @@ fn claim_window(show: Option<&str>) -> Launch {
     Launch::First(None)
 }
 
-fn listen_for_launches(listener: UnixListener, ui: slint::Weak<AppWindow>) {
+fn listen_for_launches(listener: UnixListener) {
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let mut line = String::new();
             let _ = BufReader::new(stream).read_line(&mut line);
             let Some(page) = line.trim().strip_prefix("show").map(|p| p.trim().to_string()) else { continue };
-            let ui = ui.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                let Some(ui) = ui.upgrade() else { return };
-                if let Some(i) = PAGES.iter().position(|n| *n == page) {
-                    ui.set_page(i as i32);
-                }
-                // Wayland has no way for an app to un-minimize itself, so map the window afresh.
-                let _ = ui.hide();
-                let _ = ui.show();
-            });
+            request_window(page);
+        }
+    });
+}
+
+fn request_window(page: String) {
+    let _ = slint::invoke_from_event_loop(move || {
+        let result = GUI.with(|gui| -> anyhow::Result<()> {
+            let mut gui = gui.borrow_mut();
+            if gui.is_none() {
+                *gui = Some(create_gui(&[], None, true)?);
+            }
+            let ui = &gui.as_ref().unwrap().ui;
+            if let Some(i) = PAGES.iter().position(|n| *n == page) {
+                ui.set_page(i as i32);
+            }
+            // Remap a visible window so it can be brought back after minimizing on Wayland.
+            if ui.window().is_visible() {
+                ui.hide()?;
+            }
+            Ok(ui.show()?)
+        });
+        if let Err(e) = result {
+            log::warn!("cannot open the OpenCUE window: {e}");
         }
     });
 }
@@ -1093,30 +1120,81 @@ fn listen_for_launches(listener: UnixListener, ui: slint::Weak<AppWindow>) {
 
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    // Matches opencue.desktop, so the compositor shows the right window icon.
-    let args: Vec<String> = std::env::args().collect();
-    let arg = |flag: &str, n: usize| args.iter().position(|a| a == flag).and_then(|i| args.get(i + n)).cloned();
+    let args: Vec<String> = std::env::args().skip(1).collect();
     // `--screenshot <page> <file.png>` renders off-screen and exits.
-    let screenshot =
-        arg("--screenshot", 1).map(|page| (page, arg("--screenshot", 2).unwrap_or_else(|| "opencue.png".into())));
-    let minimized = args.iter().any(|a| a == "--minimized");
-    let listener = match screenshot {
-        Some(_) => None,
-        None => match claim_window((!minimized).then(|| arg("--page", 1).unwrap_or_default()).as_deref()) {
-            Launch::First(listener) => listener,
-            Launch::HandedOver => return Ok(()),
-        },
+    let screenshot = argument(&args, "--screenshot", 1)
+        .map(|page| (page, argument(&args, "--screenshot", 2).unwrap_or_else(|| "opencue.png".into())));
+    if screenshot.is_some() {
+        create_gui(&args, screenshot, false)?;
+        return Ok(());
+    }
+
+    let start_in_tray = args.iter().any(|a| is_tray_flag(a));
+    let page = (!start_in_tray).then(|| argument(&args, "--page", 1).unwrap_or_default());
+    let listener = match claim_window(page.as_deref()) {
+        Launch::First(listener) => listener,
+        Launch::HandedOver => return Ok(()),
     };
-    let offscreen = match screenshot {
-        Some(_) => Some(screenshot::install()?),
-        None => {
-            slint::BackendSelector::new().select()?;
-            None
-        }
-    };
+
+    slint::BackendSelector::new().select()?;
+    // Matches opencue.desktop, so the compositor shows the right window icon.
     if let Err(e) = slint::set_xdg_app_id("opencue") {
         log::debug!("cannot set app id: {e}");
     }
+
+    let tray = tray::OpenCueTray::start(start_in_tray).inspect_err(|e| log::info!("system tray unavailable: {e}")).ok();
+    let owns_socket = listener.is_some();
+    let result = run_gui(&args, start_in_tray, tray.is_some(), listener);
+    if let Some(tray) = tray {
+        tray.shutdown().wait();
+    }
+    if owns_socket {
+        let _ = std::fs::remove_file(window_socket());
+    }
+    result
+}
+
+fn run_gui(args: &[String], start_in_tray: bool, has_tray: bool, listener: Option<UnixListener>) -> anyhow::Result<()> {
+    // Slint creates a native window for the component. Delay creating it until the user opens it.
+    if start_in_tray && has_tray {
+        if let Some(listener) = listener {
+            listen_for_launches(listener);
+        }
+    } else {
+        let gui = create_gui(args, None, has_tray)?;
+        gui.ui.show()?;
+        if start_in_tray {
+            // Without a tray host, keep the window accessible from the taskbar.
+            let ui = gui.ui.as_weak();
+            Timer::single_shot(Duration::from_millis(200), move || {
+                if let Some(ui) = ui.upgrade() {
+                    ui.window().set_minimized(true);
+                }
+                // Handle queued manual launches after the initial minimize.
+                if let Some(listener) = listener {
+                    listen_for_launches(listener);
+                }
+            });
+        } else if let Some(listener) = listener {
+            listen_for_launches(listener);
+        }
+        GUI.with(|current| current.replace(Some(gui)));
+    }
+
+    let result = slint::run_event_loop_until_quit();
+    if let Some(gui) = GUI.with(|current| current.take()) {
+        let _ = gui.ui.hide();
+    }
+    Ok(result?)
+}
+
+fn argument(args: &[String], flag: &str, offset: usize) -> Option<String> {
+    args.iter().position(|arg| arg == flag).and_then(|i| args.get(i + offset)).cloned()
+}
+
+fn create_gui(args: &[String], screenshot: Option<(String, String)>, has_tray: bool) -> anyhow::Result<Gui> {
+    let offscreen = screenshot.as_ref().map(|_| screenshot::install()).transpose()?;
+    let arg = |flag, offset| argument(args, flag, offset);
     let ui = AppWindow::new()?;
     let curve_points = Rc::new(VecModel::<CurvePoint>::default());
     let leds = Rc::new(VecModel::<Color>::default());
@@ -1125,7 +1203,7 @@ fn main() -> anyhow::Result<()> {
     ui.set_version(ss(env!("CARGO_PKG_VERSION")));
     let autostart = autostart_enabled();
     ui.set_autostart(autostart);
-    ui.set_start_minimized(login_entry_minimized());
+    ui.set_start_in_tray(login_entry_starts_in_tray());
     if autostart && screenshot.is_none() && !login_entry().exists() {
         // Installs from before the entry existed.
         set_login_entry(Some(true));
@@ -1802,12 +1880,12 @@ fn main() -> anyhow::Result<()> {
             .args(["--user", if on { "enable" } else { "disable" }, "opencue.service"])
             .status();
         let ui = w.unwrap();
-        set_login_entry(on.then(|| ui.get_start_minimized()));
+        set_login_entry(on.then(|| ui.get_start_in_tray()));
     });
     let w = ui.as_weak();
-    ui.on_start_minimized_toggled(move |minimized| {
+    ui.on_start_in_tray_toggled(move |start_in_tray| {
         if w.unwrap().get_autostart() {
-            set_login_entry(Some(minimized));
+            set_login_entry(Some(start_in_tray));
         }
     });
 
@@ -1826,8 +1904,7 @@ fn main() -> anyhow::Result<()> {
             let _ = std::process::Command::new("xdg-open").arg(url).spawn();
         }
     });
-    // Check a few seconds after opening, then once a day while the app runs (it usually opens
-    // minimized at login and stays open).
+    // Check a few seconds after launch, then once a day while the app runs.
     let update_timer = Timer::default();
     if screenshot.is_none() {
         let w = ui.as_weak();
@@ -1927,36 +2004,18 @@ fn main() -> anyhow::Result<()> {
                 update_model(&app.leds, frame.into_iter().map(|[r, g, b]| Color::from_rgb_u8(r, g, b)).collect());
             });
         }
-        return screenshot::capture(&ui, &window, &out);
-    }
-
-    spawn_poller(ui.as_weak());
-    let owns_socket = listener.is_some();
-    if let Some(listener) = listener {
-        listen_for_launches(listener, ui.as_weak());
-    }
-    // Showing the window again hides it first, so only closing it ends the app.
-    ui.window().on_close_requested(|| {
-        let _ = slint::quit_event_loop();
-        slint::CloseRequestResponse::HideWindow
-    });
-    ui.show()?;
-    // `--minimized` is how the login entry starts it.
-    if minimized {
-        // The compositor only minimizes a window once it is mapped.
-        let w = ui.as_weak();
-        Timer::single_shot(Duration::from_millis(200), move || {
-            if let Some(ui) = w.upgrade() {
-                ui.window().set_minimized(true);
+        screenshot::capture(&ui, &window, &out)?;
+    } else {
+        spawn_poller(ui.as_weak());
+        ui.window().on_close_requested(move || {
+            if !has_tray {
+                let _ = slint::quit_event_loop();
             }
+            slint::CloseRequestResponse::HideWindow
         });
     }
-    slint::run_event_loop_until_quit()?;
-    let _ = ui.hide();
-    if owns_socket {
-        let _ = std::fs::remove_file(window_socket());
-    }
-    Ok(())
+
+    Ok(Gui { ui, _timers: [update_timer, led_timer, screen_timer] })
 }
 
 fn make_action(index: i32, value: String) -> Action {

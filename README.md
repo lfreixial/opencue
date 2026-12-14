@@ -86,8 +86,10 @@ off there). A download or source install updates itself with the **Update** butt
 with your AUR helper as usual. The check is a single request to GitHub's public API, and nothing about you or
 your system is sent.
 
-Then open **OpenCUE** from your app menu, or run `opencue-gui`. It also opens minimized at login
-(`~/.config/autostart/opencue.desktop`); Settings has switches to turn that off or open the window normally.
+Open **OpenCUE** from your app menu or click its system tray icon. It starts in the tray at login
+by default, and closing the window returns it to the tray. Use **Quit OpenCUE** in the tray menu to
+exit the app. Settings lets you disable login startup or open the window immediately. On a desktop
+without a supported tray, OpenCUE starts minimized in the taskbar.
 
 ### Uninstall
 
@@ -138,9 +140,9 @@ Pixels stay in memory; no screen recordings are saved. Ambilight zones turn off 
 
 ## Troubleshooting
 
-- **The window opens (not minimized) at login on KDE Plasma**: Plasma restores apps that were open when
+- **The OpenCUE window opens at login on KDE Plasma**: Plasma restores apps that were open when
   you logged out. Exclude it in System Settings, Session, Desktop Session, "Applications to be excluded
-  from session" (`opencue-gui`), and the login entry opens it minimized instead.
+  from session" (`opencue-gui`), so the login entry can start it in the tray.
 - **"no permission for /dev/hidrawN"**: run `sudo ./install.sh --udev`, then unplug and replug the
   device (or reboot).
 - **Nexus shortcuts do nothing**: the udev rule also grants access to `/dev/uinput`, which is used to
