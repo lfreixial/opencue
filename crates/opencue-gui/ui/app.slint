@@ -464,6 +464,8 @@ export component AppWindow inherits Window {
     callback discord-save(string, string);
     callback discord-connect();
     callback discord-disconnect();
+    // AI agents
+    in property <string> agents-status;
 
     // settings
     in-out property <bool> fahrenheit;
@@ -1029,6 +1031,7 @@ export component AppWindow inherits Window {
                     title: !root.nexus-present ? "NEXUS (not detected; preview only)"
                         : !root.nexus-preview-shown ? "NEXUS · hidden screen preview"
                         : root.nexus-mode == 3 ? "NEXUS · click to control playback, or the track to switch player"
+                        : root.nexus-mode == 6 ? "NEXUS · click an agent to show it in herdr"
                         : root.nexus-mode == 0 ? "NEXUS · click a button to edit it"
                         : "NEXUS";
                     Rectangle {
@@ -1208,6 +1211,21 @@ export component AppWindow inherits Window {
                                     }
                                     Rectangle { vertical-stretch: 1; }
                                 }
+                            }
+                            if root.nexus-mode == 6: Card {
+                                title: "AI AGENTS";
+                                Text { text: root.agents-status; color: Theme.text; wrap: word-wrap; }
+                                Text {
+                                    text: "Coding agents running in herdr, on this computer or another machine herdr reaches, with what each is doing: Needs you (waiting for an answer or a permission), Done (finished while you weren't looking), Working or Idle. Tap one on the NEXUS to show it in herdr's window.";
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: "On the right: how much of your Claude and ChatGPT (Codex) plan limits is left, for the 5-hour window and the week. They come from the Claude Code and Codex logins on this computer and refresh every 5 minutes. Green, then amber past 70% used and red past 90%.";
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                }
+                                Rectangle { vertical-stretch: 1; }
                             }
                             if root.nexus-mode == 0: Card {
                                 title: "PAGES";

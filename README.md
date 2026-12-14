@@ -29,6 +29,10 @@ the Elite LCD pump screen (including GIFs) and iCUE NEXUS touch shortcuts.
 - **Game stats on the Nexus**: pick up to 6 of FPS, frame time, 1% and 0.1% lows, 99th percentile frame time,
   stutters, GPU temperature / hotspot / memory temperature, GPU load / power / clock, VRAM, CPU temperature and
   load, and liquid temperature. FPS comes from MangoHud (one click in the app sets it up).
+- **AI agents on the Nexus**: your coding agents running in herdr, on this computer or
+  another machine herdr reaches, each showing **Needs you**, **Done**, **Working** or **Idle**. Tap one to jump to
+  it in herdr's window. Beside them, how much of your Claude and ChatGPT (Codex) plan limits is left for the
+  5-hour window and the week, read with the Claude Code and Codex CLIs' logins and refreshed every 5 minutes.
 - **Profiles** you can switch from the app, the CLI or a Nexus button.
 - **Safety first**: every fan and the pump go to 100% above a critical liquid or CPU temperature, and any
   fan whose sensor stops reporting does the same. The pump never drops below 50%. When OpenCUE stops, the

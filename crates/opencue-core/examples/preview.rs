@@ -2,7 +2,7 @@
 
 use opencue_core::config::{LcdConfig, LcdMode, NexusConfig, NexusMode, NexusScreen};
 use opencue_core::render::{lcd, nexus};
-use opencue_core::telemetry::{ChannelState, NowPlaying, Telemetry};
+use opencue_core::telemetry::{Agent, AgentStatus, ChannelState, NowPlaying, Telemetry, UsageProvider, UsageWindow};
 
 fn main() {
     let out = std::path::PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| ".".into()));
@@ -29,7 +29,33 @@ fn main() {
         players: 1,
         ..Default::default()
     });
-    let modes = [NexusMode::Buttons, NexusMode::Sysinfo, NexusMode::Clock, NexusMode::Media];
+    let agent = |name: &str, app: &str, machine: Option<&str>, status| Agent {
+        terminal: name.into(),
+        name: name.into(),
+        app: app.into(),
+        machine: machine.map(Into::into),
+        status,
+    };
+    t.agents.agents = vec![
+        agent("opencue", "claude-code", None, AgentStatus::Working),
+        agent("api", "codex", None, AgentStatus::Blocked),
+        agent("website", "claude-code", Some("server"), AgentStatus::Done),
+        agent("docs", "codex", None, AgentStatus::Idle),
+    ];
+    let window = |label: &str, used_percent| UsageWindow { label: label.into(), used_percent, resets_at: None };
+    t.agents.usage = vec![
+        UsageProvider {
+            name: "Claude".into(),
+            windows: vec![window("5h", 4.0), window("Wk", 74.0)],
+            ..Default::default()
+        },
+        UsageProvider {
+            name: "Codex".into(),
+            windows: vec![window("5h", 93.0), window("Wk", 16.0)],
+            ..Default::default()
+        },
+    ];
+    let modes = [NexusMode::Buttons, NexusMode::Sysinfo, NexusMode::Clock, NexusMode::Media, NexusMode::Agents];
     for (i, mode) in modes.into_iter().enumerate() {
         let cfg = NexusConfig::default();
         nexus::render(&cfg, NexusScreen::from_mode(mode, 0), 0, Some(1), &t, false)
