@@ -49,7 +49,9 @@ Fan control must fail safe: never let a pump stop, and run at 100% when a temper
    (`scripts/bump-version.sh` does the same locally).
 2. **Merge that PR.** *Tag release* then tags the merge commit `vX.Y.Z`, and *Release* builds the
    Linux binaries and publishes the release with GitHub's notes: the PRs merged since the last
-   release. Edit the notes on the release page if you want.
+   release, titled "OpenCUE vX.Y.Z". Edit the notes on the release page if you want. To leave a
+   PR out of the notes (housekeeping such as an AUR bump), give it the `skip-release-notes`
+   label; `.github/release.yml` sets what's left out.
 
 Pushing a `vX.Y.Z` tag yourself still works too, as long as `Cargo.toml` already has that version.
 To rebuild a release whose build failed, run **Release** by hand with its tag.
