@@ -1,13 +1,14 @@
 //! Coding agents from herdr and AI plan usage, for the Nexus AI agents screen.
 //!
-//! herdr's app lists every space, tab and terminal in its window, those on other machines
-//! included, with each agent's status. When the window is closed, herdr-core (`hc`) still lists
-//! the terminals on this computer. Usage comes from the same endpoints the Claude Code and Codex
+//! herdr-core (`hc events`) streams its terminals, those on connected machines included, and
+//! every change to them as it happens, so an agent's status reaches the Nexus at once without
+//! polling. herdr's app is only asked where a terminal is when one is tapped. Usage comes from the same endpoints the Claude Code and Codex
 //! CLIs use, with their logins.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -93,76 +94,144 @@ fn text(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| !s.is_empty())
 }
 
-/// Agents in `herdr-app ls` output: terminals running a known agent app, in window order.
-pub fn parse_app_ls(json: &str) -> Result<Vec<Agent>> {
-    let v: Value = serde_json::from_str(json)?;
-    let spaces = v["spaces"].as_array().ok_or_else(|| anyhow!("herdr-app ls: no spaces"))?;
-    let mut agents = Vec::new();
-    for space in spaces {
-        for tab in space["tabs"].as_array().into_iter().flatten() {
-            for term in tab["terminals"].as_array().into_iter().flatten() {
-                let (Some(app), Some(terminal)) = (text(&term["app"]), text(&term["terminal"])) else { continue };
-                let name = text(&term["name"]).or(text(&space["name"])).unwrap_or(terminal);
-                agents.push(Agent {
-                    terminal: terminal.into(),
-                    name: name.into(),
-                    app: app.into(),
-                    machine: text(&space["machine"]).map(Into::into),
-                    status: status(text(&term["status"])),
-                });
+/// What a line from herdr's event stream means for the list of agents.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Update {
+    /// The agents may have changed: read them again.
+    Changed,
+    /// Nothing an agent shows changed (a title spinner, a resize, a heartbeat).
+    Unchanged,
+    /// The stream can't be followed from here: subscribe again for a fresh snapshot.
+    Resubscribe,
+}
+
+/// herdr's terminals as its event stream describes them: a snapshot, then each change applied.
+#[derive(Debug, Default)]
+pub struct Terminals(Vec<Value>);
+
+impl Terminals {
+    /// Apply one line of `hc events --json`.
+    pub fn apply(&mut self, line: &str) -> Update {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { return Update::Unchanged };
+        // The snapshot that starts the stream, and the fresh one after `missed`.
+        if let Some(list) = v["terminals"].as_array().or_else(|| v["params"]["terminals"].as_array()) {
+            self.0 = list.clone();
+            return Update::Changed;
+        }
+        match v["method"].as_str() {
+            Some("event") => {}
+            Some("missed") => return Update::Resubscribe,
+            _ => return Update::Unchanged,
+        }
+        let params = &v["params"];
+        let address = &params["terminal"];
+        let data = &params["data"];
+        let at = self.0.iter().position(|t| &t["address"] == address);
+        match (params["type"].as_str(), at) {
+            (Some("created"), _) if data.is_object() => {
+                match at {
+                    Some(i) => self.0[i] = data.clone(),
+                    None => self.0.push(data.clone()),
+                }
+                Update::Changed
             }
+            (Some("removed"), Some(i)) => {
+                self.0.remove(i);
+                Update::Changed
+            }
+            (Some("removed"), None) => Update::Unchanged,
+            (Some("status" | "labels" | "finished"), Some(i)) => {
+                let Some(fields) = data.as_object() else { return Update::Resubscribe };
+                for (key, value) in fields {
+                    self.0[i][key] = value.clone();
+                }
+                if params["type"] == "finished" {
+                    self.0[i]["state"] = "finished".into();
+                }
+                Update::Changed
+            }
+            // A turn event's `state` is the turn's, not the terminal's: take only its number.
+            (Some("turn"), Some(i)) => {
+                self.0[i]["turn"] = data["turn"].clone();
+                Update::Changed
+            }
+            (Some("title" | "turn" | "size" | "doc" | "keep" | "foreground"), _) => Update::Unchanged,
+            // A lost or restarted terminal, an unknown one or a new kind of event.
+            _ => Update::Resubscribe,
         }
     }
-    Ok(agents)
-}
 
-const SHELLS: [&str; 8] = ["sh", "bash", "zsh", "fish", "nu", "dash", "ksh", "tcsh"];
-
-/// Agents in `hc ls --json` output, for when herdr's window is closed: terminals whose agent has
-/// reported a status or whose program isn't a shell.
-pub fn parse_core_ls(json: &str) -> Result<Vec<Agent>> {
-    let v: Value = serde_json::from_str(json)?;
-    let terminals = v["terminals"].as_array().ok_or_else(|| anyhow!("hc ls: no terminals"))?;
-    Ok(terminals
-        .iter()
-        .filter(|t| t["state"].as_str() == Some("live"))
-        .filter_map(|t| {
-            let terminal = text(&t["address"])?;
-            let app = text(&t["agent"]).unwrap_or_default();
-            let reported = text(&t["status"]);
-            if reported.is_none() && (app.is_empty() || SHELLS.contains(&app)) {
-                return None;
-            }
-            let name = text(&t["where"]).and_then(|w| w.split(" / ").next()).unwrap_or(terminal);
-            Some(Agent {
-                terminal: terminal.into(),
-                name: name.into(),
-                app: app.into(),
-                machine: None,
-                status: status(reported),
+    /// The live terminals running an agent in one of herdr's spaces, oldest first.
+    pub fn agents(&self) -> Vec<Agent> {
+        self.0
+            .iter()
+            .filter(|t| t["state"].as_str() == Some("live") && text(&t["labels"]["herdr.space"]).is_some())
+            .filter_map(|t| {
+                let address = text(&t["address"])?;
+                let app = text(&t["status"]["app"])?;
+                let place = text(&t["labels"]["where"]).and_then(|w| w.split(" / ").next());
+                Some(Agent {
+                    terminal: address.into(),
+                    name: text(&t["name"]).or(place).unwrap_or(address).into(),
+                    app: app.into(),
+                    machine: address.split_once('/').map(|(machine, _)| machine.into()),
+                    status: match status(text(&t["status"]["state"])) {
+                        // herdr's window shows a finished turn as idle once someone has looked.
+                        AgentStatus::Done if seen(t) => AgentStatus::Idle,
+                        other => other,
+                    },
+                })
             })
-        })
-        .collect())
+            .collect()
+    }
 }
 
-/// The agents herdr knows about, or why there are none to show.
-pub fn poll_herdr() -> std::result::Result<Vec<Agent>, String> {
-    let app = find_program("herdr-app");
-    let core = find_program("herdr-core").or_else(|| find_program("hc"));
-    if app.is_none() && core.is_none() {
-        return Err("herdr isn't installed".into());
+/// Whether the agent's latest turn has been looked at in herdr's window.
+fn seen(terminal: &Value) -> bool {
+    let turn = terminal["turn"].as_u64();
+    turn.is_some() && text(&terminal["labels"]["herdr.seen"]).and_then(|s| s.parse().ok()) == turn
+}
+
+/// A running `hc events --json`, its lines arriving on `lines`. Dropping it ends it.
+pub struct Subscription {
+    child: Child,
+    pub lines: Receiver<String>,
+}
+
+impl Subscription {
+    /// Follow herdr's terminals, or say why that isn't possible.
+    pub fn start() -> std::result::Result<Self, String> {
+        let core = find_program("herdr-core").or_else(|| find_program("hc")).ok_or("herdr isn't installed")?;
+        let mut child = Command::new(core)
+            .args(["events", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "herdr isn't running".to_string())?;
+        let out = child.stdout.take().ok_or("herdr isn't running")?;
+        let (tx, lines) = mpsc::channel();
+        let read = move || {
+            for line in BufReader::new(out).lines() {
+                if line.ok().is_none_or(|line| tx.send(line).is_err()) {
+                    break;
+                }
+            }
+        };
+        if thread::Builder::new().name("herdr-events".into()).spawn(read).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("herdr isn't running".into());
+        }
+        Ok(Self { child, lines })
     }
-    if let Some(app) = &app
-        && let Ok(agents) = run(app, &["ls"], None, HERDR_TIMEOUT).and_then(|out| parse_app_ls(&out))
-    {
-        return Ok(agents);
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
-    if let Some(core) = &core
-        && let Ok(agents) = run(core, &["ls", "--json"], None, HERDR_TIMEOUT).and_then(|out| parse_core_ls(&out))
-    {
-        return Ok(agents);
-    }
-    Err("herdr isn't running".into())
 }
 
 /// The ids of the space and tab holding `terminal`, from `herdr-app ls` output.
@@ -383,23 +452,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agents_from_the_app_include_remote_ones_and_skip_shells() {
-        let json = r#"{"spaces":[
-            {"name":"api","machine":null,"tabs":[{"name":"1","terminals":[
-                {"terminal":"t5","status":"working","app":"codex","name":null},
-                {"terminal":"t1b","status":null,"app":"claude-code","name":"review"},
-                {"terminal":"t6","status":null,"app":null,"name":null}]}]},
-            {"name":"backend","machine":"server","tabs":[{"name":"1","terminals":[
-                {"terminal":"m1:t2","status":"blocked","app":"claude-code","name":null}]}]}]}"#;
-        let agents = parse_app_ls(json).unwrap();
-        assert_eq!(agents.len(), 3);
-        assert_eq!((agents[0].name.as_str(), agents[0].status), ("api", AgentStatus::Working));
-        assert_eq!((agents[1].name.as_str(), agents[1].status), ("review", AgentStatus::Idle));
-        assert_eq!(agents[2].machine.as_deref(), Some("server"));
-        assert_eq!(agents[2].status, AgentStatus::Blocked);
-    }
-
-    #[test]
     fn finds_the_space_and_tab_of_a_terminal() {
         let json = r#"{"spaces":[
             {"id":"sp1","tabs":[{"id":"tb1","terminals":[{"terminal":"t2"}]}]},
@@ -408,17 +460,68 @@ mod tests {
         assert_eq!(find_terminal(json, "t9"), None);
     }
 
+    const SNAPSHOT: &str = r#"{"channel":null,"seq":1,"terminals":[
+        {"address":"t2","state":"live","status":null,"name":null,"labels":{"herdr.space":"sp1","where":"website / 1"}},
+        {"address":"t5","state":"live","status":{"app":"codex","state":"working"},"name":null,"labels":{"herdr.space":"sp2","where":"api / 1"}},
+        {"address":"t9","state":"finished","status":{"app":"claude-code","state":"done"},"name":null,"labels":{"herdr.space":"sp2","where":"x / 1"}},
+        {"address":"t1h","state":"live","status":{"app":"claude-code","state":"idle"},"name":null,"labels":{}},
+        {"address":"server/t3","state":"live","status":{"app":"claude-code","state":"blocked"},"name":"api","labels":{"herdr.space":"sp3","where":"api / 1"}}]}"#;
+
+    fn event(kind: &str, terminal: &str, data: &str) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"event","params":{{"data":{data},"seq":2,"terminal":"{terminal}","type":"{kind}"}}}}"#
+        )
+    }
+
     #[test]
-    fn agents_from_the_core_when_the_window_is_closed() {
-        let json = r#"{"terminals":[
-            {"address":"t2","agent":"zsh","state":"live","where":"website / 1"},
-            {"address":"t5","agent":"codex","state":"live","status":"done","where":"api / 1"},
-            {"address":"t9","agent":"claude-code","state":"finished","status":"done","where":"x / 1"},
-            {"address":"t16","agent":"claude-code","state":"live","where":"opencue / 1"}]}"#;
-        let agents = parse_core_ls(json).unwrap();
-        assert_eq!(agents.iter().map(|a| a.terminal.as_str()).collect::<Vec<_>>(), ["t5", "t16"]);
-        assert_eq!((agents[0].name.as_str(), agents[0].status), ("api", AgentStatus::Done));
-        assert_eq!(agents[1].status, AgentStatus::Idle);
+    fn agents_from_the_event_snapshot() {
+        let mut terminals = Terminals::default();
+        assert_eq!(terminals.apply(SNAPSHOT), Update::Changed);
+        let agents = terminals.agents();
+        // Shells, finished terminals and terminals outside herdr's spaces aren't agents.
+        assert_eq!(agents.iter().map(|a| a.terminal.as_str()).collect::<Vec<_>>(), ["t5", "server/t3"]);
+        assert_eq!((agents[0].name.as_str(), agents[0].app.as_str()), ("api", "codex"));
+        assert_eq!((agents[0].status, agents[0].machine.as_deref()), (AgentStatus::Working, None));
+        assert_eq!((agents[1].name.as_str(), agents[1].status), ("api", AgentStatus::Blocked));
+        assert_eq!(agents[1].machine.as_deref(), Some("server"));
+    }
+
+    #[test]
+    fn events_change_the_agents() {
+        let mut terminals = Terminals::default();
+        terminals.apply(SNAPSHOT);
+        let done = event("status", "t5", r#"{"reported":true,"status":{"app":"codex","state":"done"}}"#);
+        assert_eq!(terminals.apply(&done), Update::Changed);
+        assert_eq!(terminals.agents()[0].status, AgentStatus::Done);
+        // Once its turn has been seen in herdr's window, a done agent is idle there and here.
+        terminals.apply(&event("turn", "t5", r#"{"state":"done","turn":7}"#));
+        let seen = event("labels", "t5", r#"{"labels":{"herdr.space":"sp2","herdr.seen":"7","where":"api / 1"}}"#);
+        terminals.apply(&seen);
+        assert_eq!(terminals.agents()[0].status, AgentStatus::Idle);
+
+        let started = event("status", "t2", r#"{"status":{"app":"claude-code","state":"working"}}"#);
+        terminals.apply(&started);
+        assert_eq!(terminals.agents()[0].terminal, "t2");
+
+        let created =
+            event("created", "t20", r#"{"address":"t20","state":"live","status":null,"name":null,"labels":{}}"#);
+        assert_eq!(terminals.apply(&created), Update::Changed);
+        let labelled = event("labels", "t20", r#"{"labels":{"herdr.space":"sp1","where":"new / 1"}}"#);
+        terminals.apply(&labelled);
+        terminals.apply(&event("status", "t20", r#"{"status":{"app":"codex","state":"idle"}}"#));
+        assert!(terminals.agents().iter().any(|a| a.terminal == "t20" && a.name == "new"));
+
+        terminals.apply(&event("finished", "t20", r#"{"exit_code":0,"reason":"exited"}"#));
+        terminals.apply(&event("removed", "t5", "{}"));
+        let left = terminals.agents();
+        assert_eq!(left.iter().map(|a| a.terminal.as_str()).collect::<Vec<_>>(), ["t2", "server/t3"]);
+
+        assert_eq!(terminals.apply(&event("title", "t2", r#"{"title":"⠙ x"}"#)), Update::Unchanged);
+        let heartbeat = r#"{"jsonrpc":"2.0","method":"heartbeat","params":{"seq":3}}"#;
+        assert_eq!(terminals.apply(heartbeat), Update::Unchanged);
+        assert_eq!(terminals.apply(&event("status", "t99", "{}")), Update::Resubscribe);
+        assert_eq!(terminals.apply(&event("lost", "t2", "{}")), Update::Resubscribe);
+        assert_eq!(terminals.apply(r#"{"jsonrpc":"2.0","method":"missed","params":{}}"#), Update::Resubscribe);
     }
 
     #[test]
