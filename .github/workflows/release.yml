@@ -61,3 +61,5 @@ jobs:
             ${{ env.ASSET }}
             ${{ env.ASSET }}.sha256
           fail_on_unmatched_files: true
+          # A new release gets GitHub's list of PRs merged since the last one; edit it afterwards.
+          generate_release_notes: true
