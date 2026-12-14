@@ -6,11 +6,14 @@ use image::RgbaImage;
 use image::imageops::FilterType;
 
 use super::{Fonts, blend, fill_rect, fmt_temp, fonts, local_time, solid};
-use crate::config::{Action, DISCORD_ACTIONS, GameMetric, NexusConfig, NexusMode, parse_color};
+use crate::config::{Action, DISCORD_ACTIONS, GameMetric, NexusConfig, NexusMode, NexusScreen, parse_color};
 use crate::devices::nexus::{HEIGHT, WIDTH};
 use crate::telemetry::{DiscordState, NowPlaying, Telemetry};
 
 const GAP: i32 = 4;
+const PAGE_DOT_STEP: i32 = 11;
+const PAGE_DOTS_Y: i32 = HEIGHT as i32 - 4;
+const PAGE_DOT_DIM: [u8; 3] = [92, 98, 112];
 
 /// Media mode transport buttons, left to right, as `Action::Media` names.
 pub const MEDIA_CONTROLS: [&str; 5] = ["previous", "rewind", "play_pause", "forward", "next"];
@@ -67,13 +70,23 @@ pub fn media_control_at(x: u16) -> Option<usize> {
 }
 
 /// Render the strip. `pressed` highlights the button currently being touched.
-pub fn render(cfg: &NexusConfig, page: usize, pressed: Option<usize>, t: &Telemetry, fahrenheit: bool) -> RgbaImage {
+pub fn render(
+    cfg: &NexusConfig,
+    screen: NexusScreen,
+    page: usize,
+    pressed: Option<usize>,
+    t: &Telemetry,
+    fahrenheit: bool,
+) -> RgbaImage {
     let mut img = solid(WIDTH, HEIGHT, [0, 0, 0]);
     let f = fonts();
     let h = HEIGHT as f32;
-    match cfg.mode {
-        NexusMode::Buttons => {
-            let Some(p) = cfg.pages.get(page.min(cfg.pages.len().saturating_sub(1))) else { return img };
+    match screen {
+        NexusScreen::Custom(index) => {
+            let Some(group) = cfg.button_screens.get(index) else { return img };
+            let Some(p) = group.pages.get(page) else { return img };
+            let multi_page = group.pages.len() > 1;
+            let footer = if multi_page { 4 } else { 0 };
             let n = p.buttons.len();
             for (i, b) in p.buttons.iter().enumerate() {
                 let (x0, x1) = button_span(i, n);
@@ -87,21 +100,23 @@ pub fn render(cfg: &NexusConfig, page: usize, pressed: Option<usize>, t: &Teleme
                 if pressed == Some(i) {
                     bg = bg.map(|v| v.saturating_add(60));
                 }
-                rounded_rect(&mut img, x0, 3, x1, HEIGHT as i32 - 3, 8.0, bg);
+                rounded_rect(&mut img, x0, 3, x1, PAGE_DOTS_Y - footer, 8.0, bg);
                 let size = f.fit_size(&b.label, 22.0, (x1 - x0 - 10) as f32);
-                f.draw_centered(&mut img, &b.label, size, (x0 + x1) as f32 / 2.0, h / 2.0, parse_color(&b.text_color));
+                f.draw_centered(
+                    &mut img,
+                    &b.label,
+                    size,
+                    (x0 + x1) as f32 / 2.0,
+                    (h - footer as f32) / 2.0,
+                    parse_color(&b.text_color),
+                );
             }
-            if cfg.pages.len() > 1 {
-                // page dots along the bottom edge
-                let total = cfg.pages.len() as i32;
-                let start = WIDTH as i32 / 2 - total * 5;
-                for i in 0..total {
-                    let c = if i as usize == page { [0, 200, 255] } else { [70, 70, 80] };
-                    fill_rect(&mut img, start + i * 10, HEIGHT as i32 - 3, 6, 2, c);
-                }
+            if multi_page {
+                let number = format!("{} / {}", page + 1, group.pages.len());
+                f.draw(&mut img, &number, 8.0, GAP as f32, h - 1.0, DIM);
             }
         }
-        NexusMode::Sysinfo => {
+        NexusScreen::BuiltIn(NexusMode::Sysinfo) => {
             let cells = [
                 ("CPU", fmt_temp(t.system.cpu_temp, fahrenheit), t.system.cpu_load),
                 ("GPU", fmt_temp(t.system.gpu_temp, fahrenheit), t.system.gpu_load),
@@ -118,16 +133,41 @@ pub fn render(cfg: &NexusConfig, page: usize, pressed: Option<usize>, t: &Teleme
                 f.draw_centered(&mut img, &value, 22.0, cx, 31.0, [240, 240, 245]);
             }
         }
-        NexusMode::Clock => {
+        NexusScreen::BuiltIn(NexusMode::Clock) => {
             let (hh, mm, ss, date) = local_time();
             let text = format!("{hh:02}:{mm:02}:{ss:02}    {date}");
             f.draw_centered(&mut img, &text, 28.0, WIDTH as f32 / 2.0, h / 2.0, [240, 240, 245]);
         }
-        NexusMode::Media => media(&mut img, f, t.now_playing.as_ref(), pressed),
-        NexusMode::Gaming => gaming(&mut img, f, &cfg.game_metrics, t, fahrenheit),
-        NexusMode::Call => call(&mut img, f, &t.discord, pressed),
+        NexusScreen::BuiltIn(NexusMode::Media) => media(&mut img, f, t.now_playing.as_ref(), pressed),
+        NexusScreen::BuiltIn(NexusMode::Gaming) => gaming(&mut img, f, &cfg.game_metrics, t, fahrenheit),
+        NexusScreen::BuiltIn(NexusMode::Call) => call(&mut img, f, &t.discord, pressed),
+        NexusScreen::BuiltIn(NexusMode::Buttons) => {}
+    }
+    if let Some(index) = cfg.visible_screens().position(|visible| visible == screen) {
+        draw_page_indicator(&mut img, f, index, cfg.visible_screens().count());
     }
     img
+}
+
+fn draw_page_indicator(img: &mut RgbaImage, f: &Fonts, current: usize, total: usize) {
+    if total < 2 {
+        return;
+    }
+    let center = WIDTH as i32 / 2;
+    if total > ((WIDTH as i32 - 2 * GAP) / PAGE_DOT_STEP) as usize {
+        let label = format!("{} / {total}", current + 1);
+        let width = f.text_width(&label, 9.0).ceil() as i32 + 2 * GAP;
+        fill_rect(img, center - width / 2, PAGE_DOTS_Y - 5, width, 9, [0, 0, 0]);
+        f.draw_centered(img, &label, 9.0, center as f32, (PAGE_DOTS_Y - 1) as f32, ACCENT);
+        return;
+    }
+
+    let first = center - (total as i32 - 1) * PAGE_DOT_STEP / 2;
+    for index in 0..total {
+        let x = first + index as i32 * PAGE_DOT_STEP;
+        let (half_width, color) = if index == current { (4, ACCENT) } else { (2, PAGE_DOT_DIM) };
+        rounded_rect(img, x - half_width, PAGE_DOTS_Y, x + half_width, HEIGHT as i32 - 1, 1.5, color);
+    }
 }
 
 const TEXT: [u8; 3] = [240, 240, 245];
@@ -422,6 +462,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_screen_highlights_its_own_dot() {
+        let mut cfg = NexusConfig::default();
+        cfg.button_screens.push(cfg.button_screens[0].clone());
+        let screens = [
+            NexusScreen::Custom(0),
+            NexusScreen::Custom(1),
+            NexusScreen::BuiltIn(NexusMode::Sysinfo),
+            NexusScreen::BuiltIn(NexusMode::Clock),
+            NexusScreen::BuiltIn(NexusMode::Media),
+            NexusScreen::BuiltIn(NexusMode::Gaming),
+            NexusScreen::BuiltIn(NexusMode::Call),
+        ];
+        for (active, screen) in screens.into_iter().enumerate() {
+            let img = render(&cfg, screen, 0, None, &Telemetry::default(), false);
+            let row = HEIGHT - 3;
+            for index in 0..screens.len() {
+                let x = WIDTH / 2 - 33 + index as u32 * 11;
+                let expected = if index == active { ACCENT } else { PAGE_DOT_DIM };
+                assert_eq!(img.get_pixel(x, row).0[..3], expected, "{screen:?}, dot {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_screens_are_omitted_from_the_dots() {
+        let mut cfg = NexusConfig::default();
+        cfg.button_screens.push(cfg.button_screens[0].clone());
+        cfg.set_visible(NexusScreen::Custom(1), false);
+        cfg.set_visible(NexusScreen::BuiltIn(NexusMode::Clock), false);
+        let img = render(&cfg, NexusScreen::BuiltIn(NexusMode::Media), 0, None, &Telemetry::default(), false);
+        let row = HEIGHT - 3;
+        assert_eq!(img.get_pixel(WIDTH / 2, row).0[..3], ACCENT);
+        assert_eq!(
+            (1..WIDTH)
+                .filter(|&x| {
+                    let pixel = img.get_pixel(x, row).0;
+                    pixel[..3] == PAGE_DOT_DIM && img.get_pixel(x - 1, row).0[..3] != PAGE_DOT_DIM
+                })
+                .count(),
+            4
+        );
+    }
+
+    #[test]
     fn touch_maps_to_buttons() {
         assert_eq!(button_at(0, 4), Some(0));
         assert_eq!(button_at(639, 4), Some(3));
@@ -451,7 +535,7 @@ mod tests {
 
     #[test]
     fn media_renders_at_every_position() {
-        let cfg = NexusConfig { mode: NexusMode::Media, ..Default::default() };
+        let cfg = NexusConfig::default();
         for pos in [0, 1, 300_000, 1_000_000, 199_000_000, 200_000_000, 250_000_000] {
             let np = NowPlaying {
                 title: "t".into(),
@@ -461,23 +545,23 @@ mod tests {
                 ..Default::default()
             };
             let t = Telemetry { now_playing: Some(np), ..Default::default() };
-            render(&cfg, 0, None, &t, false);
+            render(&cfg, NexusScreen::BuiltIn(NexusMode::Media), 0, None, &t, false);
         }
     }
 
     #[test]
     fn game_stats_render_with_and_without_a_game() {
-        let cfg = NexusConfig { mode: NexusMode::Gaming, game_metrics: GameMetric::ALL.to_vec(), ..Default::default() };
+        let cfg = NexusConfig { game_metrics: GameMetric::ALL.to_vec(), ..Default::default() };
         let mut t = Telemetry::default();
-        render(&cfg, 0, None, &t, false);
+        render(&cfg, NexusScreen::BuiltIn(NexusMode::Gaming), 0, None, &t, false);
         t.game = Some(crate::gamestats::GameStats { fps: 143.7, low1: 97.2, stutters: 3, ..Default::default() });
         t.system.gpu_hotspot = Some(101.0);
-        render(&cfg, 0, None, &t, true);
+        render(&cfg, NexusScreen::BuiltIn(NexusMode::Gaming), 0, None, &t, true);
         assert_eq!(game_value(GameMetric::Fps, &t, false).0, "144");
         assert_eq!(game_value(GameMetric::GpuHotspot, &t, false).1, AMBER);
         assert_eq!(game_value(GameMetric::CpuTemp, &t, false), ("--".into(), DIM));
         let empty = NexusConfig { game_metrics: vec![], ..cfg };
-        render(&empty, 0, None, &t, false);
+        render(&empty, NexusScreen::BuiltIn(NexusMode::Gaming), 0, None, &t, false);
     }
 
     #[test]
@@ -485,9 +569,9 @@ mod tests {
         assert_eq!(call_control_at(0), None);
         assert_eq!(call_control_at(CALL_X0 as u16), Some(0));
         assert_eq!(call_control_at(639), Some(DISCORD_ACTIONS.len() - 1));
-        let cfg = NexusConfig { mode: NexusMode::Call, ..Default::default() };
+        let cfg = NexusConfig::default();
         let mut t = Telemetry::default();
-        render(&cfg, 0, None, &t, false);
+        render(&cfg, NexusScreen::BuiltIn(NexusMode::Call), 0, None, &t, false);
         t.discord = DiscordState {
             connected: true,
             in_call: true,
@@ -495,7 +579,7 @@ mod tests {
             mute: true,
             ..Default::default()
         };
-        render(&cfg, 0, Some(0), &t, false);
+        render(&cfg, NexusScreen::BuiltIn(NexusMode::Call), 0, Some(0), &t, false);
         assert!(discord_active(&t.discord, "mute"));
         assert!(!discord_active(&t.discord, "deafen"));
     }

@@ -72,11 +72,13 @@ fn to_bgra(rgba: &[u8]) -> Vec<u8> {
 impl NexusTouch {
     pub fn read(&self, timeout: Duration) -> Result<Option<Touch>> {
         let d = self.dev.read(64, timeout)?;
-        if d.len() < 8 {
-            return Ok(None);
-        }
-        Ok(Some(Touch { pressed: d[5] == 1, x: u16::from_le_bytes([d[6], d[7]]) }))
+        Ok(decode_touch(&d))
     }
+}
+
+fn decode_touch(report: &[u8]) -> Option<Touch> {
+    let [0x01, 0x02, 0x21, _, _, state, x_low, x_high, ..] = *report else { return None };
+    Some(Touch { pressed: state != 0, x: u16::from_le_bytes([x_low, x_high]) })
 }
 
 #[cfg(test)]
@@ -86,5 +88,13 @@ mod tests {
     #[test]
     fn swaps_red_and_blue() {
         assert_eq!(to_bgra(&[255, 10, 0, 255, 1, 2, 3, 4]), [0, 10, 255, 255, 3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn decodes_touch_reports_and_ignores_other_input() {
+        assert_eq!(decode_touch(&[1, 2, 0x21, 0, 0, 1, 0x90, 1]), Some(Touch { pressed: true, x: 400 }));
+        assert_eq!(decode_touch(&[1, 2, 0x21, 0, 0, 0, 0, 0]), Some(Touch { pressed: false, x: 0 }));
+        assert_eq!(decode_touch(&[1, 2, 0x20, 0, 0, 0, 0, 0]), None);
+        assert_eq!(decode_touch(&[1, 2, 0x21, 0, 0, 1, 0x90]), None);
     }
 }

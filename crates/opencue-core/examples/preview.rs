@@ -1,6 +1,6 @@
 //! Render every LCD and Nexus screen to PNG files: `cargo run --example preview -- <out_dir>`.
 
-use opencue_core::config::{LcdConfig, LcdMode, NexusConfig, NexusMode};
+use opencue_core::config::{LcdConfig, LcdMode, NexusConfig, NexusMode, NexusScreen};
 use opencue_core::render::{lcd, nexus};
 use opencue_core::telemetry::{ChannelState, NowPlaying, Telemetry};
 
@@ -31,8 +31,10 @@ fn main() {
     });
     let modes = [NexusMode::Buttons, NexusMode::Sysinfo, NexusMode::Clock, NexusMode::Media];
     for (i, mode) in modes.into_iter().enumerate() {
-        let cfg = NexusConfig { mode, ..Default::default() };
-        nexus::render(&cfg, 0, Some(1), &t, false).save(out.join(format!("nexus_{i}_{mode:?}.png"))).unwrap();
+        let cfg = NexusConfig::default();
+        nexus::render(&cfg, NexusScreen::from_mode(mode, 0), 0, Some(1), &t, false)
+            .save(out.join(format!("nexus_{i}_{mode:?}.png")))
+            .unwrap();
     }
     println!("wrote previews to {}", out.display());
 }

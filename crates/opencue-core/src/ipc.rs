@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Action, Config};
+use crate::config::{Action, Config, NexusScreen};
 use crate::telemetry::Telemetry;
 
 pub fn socket_path() -> PathBuf {
@@ -28,6 +28,13 @@ pub enum Request {
     Rescan,
     /// Run a Nexus action now (the GUI's "Test action" button).
     RunAction(Action),
+    /// Show a visible screen on the NEXUS.
+    ShowNexusScreen(NexusScreen),
+    /// Show a particular page of a custom screen.
+    ShowNexusPage {
+        screen: usize,
+        page: usize,
+    },
     /// Ask Discord to authorise OpenCUE (shows a prompt in Discord).
     DiscordConnect,
     /// Forget the Discord login.

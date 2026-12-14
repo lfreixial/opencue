@@ -401,6 +401,42 @@ pub struct NexusPage {
     pub buttons: Vec<NexusButton>,
 }
 
+impl NexusPage {
+    pub fn new(name: String) -> Self {
+        Self { name, buttons: vec![NexusButton::default(), next_nexus_page_button()] }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NexusButtonScreen {
+    pub name: String,
+    pub hidden: bool,
+    pub pages: Vec<NexusPage>,
+}
+
+impl NexusButtonScreen {
+    pub fn page_target(&self, current: usize, which: &str) -> Option<usize> {
+        let count = self.pages.len();
+        if count == 0 {
+            return None;
+        }
+        match which {
+            "next" => Some((current + 1) % count),
+            "prev" | "previous" => Some((current + count - 1) % count),
+            n => n.parse::<usize>().ok().map(|n| n.saturating_sub(1).min(count - 1)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LegacyNexusPage {
+    #[serde(flatten)]
+    page: NexusPage,
+    hidden: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum NexusMode {
@@ -414,6 +450,35 @@ pub enum NexusMode {
     Gaming,
     /// Discord call controls: mute, deafen, camera, screen share, leave.
     Call,
+}
+
+impl NexusMode {
+    /// Swipe order after the custom button screens.
+    pub const BUILT_IN_SCREENS: [Self; 5] = [Self::Sysinfo, Self::Clock, Self::Media, Self::Gaming, Self::Call];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NexusScreen {
+    #[serde(alias = "page")]
+    Custom(usize),
+    BuiltIn(NexusMode),
+}
+
+impl NexusScreen {
+    pub fn from_mode(mode: NexusMode, screen: usize) -> Self {
+        match mode {
+            NexusMode::Buttons => Self::Custom(screen),
+            _ => Self::BuiltIn(mode),
+        }
+    }
+
+    pub fn mode(self) -> NexusMode {
+        match self {
+            Self::Custom(_) => NexusMode::Buttons,
+            Self::BuiltIn(mode) => mode,
+        }
+    }
 }
 
 /// One cell of the Nexus game stats screen.
@@ -523,26 +588,152 @@ impl GameMetric {
 pub struct NexusConfig {
     pub mode: NexusMode,
     pub brightness: u8,
-    pub pages: Vec<NexusPage>,
+    pub button_screens: Vec<NexusButtonScreen>,
+    #[serde(rename = "pages", skip_serializing)]
+    pub legacy_pages: Vec<LegacyNexusPage>,
+    pub hidden_screens: Vec<NexusMode>,
     /// Cells of the game stats screen, left to right.
     pub game_metrics: Vec<GameMetric>,
+}
+
+impl NexusConfig {
+    pub fn screens(&self) -> impl DoubleEndedIterator<Item = NexusScreen> + '_ {
+        (0..self.button_screens.len())
+            .map(NexusScreen::Custom)
+            .chain(NexusMode::BUILT_IN_SCREENS.into_iter().map(NexusScreen::BuiltIn))
+    }
+
+    pub fn visible_screens(&self) -> impl DoubleEndedIterator<Item = NexusScreen> + '_ {
+        self.screens().filter(|&screen| self.is_visible(screen))
+    }
+
+    pub fn is_visible(&self, screen: NexusScreen) -> bool {
+        match screen {
+            NexusScreen::Custom(i) => self.button_screens.get(i).is_some_and(|screen| !screen.hidden),
+            NexusScreen::BuiltIn(mode) => mode != NexusMode::Buttons && !self.hidden_screens.contains(&mode),
+        }
+    }
+
+    pub fn set_visible(&mut self, screen: NexusScreen, visible: bool) {
+        if self.is_visible(screen) == visible || (!visible && self.visible_screens().count() == 1) {
+            return;
+        }
+        match screen {
+            NexusScreen::Custom(i) => {
+                if let Some(screen) = self.button_screens.get_mut(i) {
+                    screen.hidden = !visible;
+                }
+            }
+            NexusScreen::BuiltIn(mode) if mode != NexusMode::Buttons => {
+                if visible {
+                    self.hidden_screens.retain(|&hidden| hidden != mode);
+                } else {
+                    self.hidden_screens.push(mode);
+                }
+            }
+            NexusScreen::BuiltIn(_) => {}
+        }
+    }
+
+    pub fn page(&self, screen: usize, page: usize) -> Option<&NexusPage> {
+        self.button_screens.get(screen)?.pages.get(page)
+    }
+
+    pub fn page_mut(&mut self, screen: usize, page: usize) -> Option<&mut NexusPage> {
+        self.button_screens.get_mut(screen)?.pages.get_mut(page)
+    }
+
+    fn normalize(&mut self) {
+        if !self.legacy_pages.is_empty() {
+            let mut pages = std::mem::take(&mut self.legacy_pages).into_iter().peekable();
+            self.button_screens.clear();
+            while let Some(LegacyNexusPage { page, hidden }) = pages.next() {
+                let name = page.name.clone();
+                let mut screen = NexusButtonScreen { name, hidden, pages: vec![page] };
+                // The original Media page's next button was followed by Apps. Keep that pair together.
+                if self.button_screens.is_empty()
+                    && screen.name == "Media"
+                    && pages.peek().is_some_and(|next| next.page.name == "Apps" && next.hidden == hidden)
+                {
+                    screen.pages.push(pages.next().unwrap().page);
+                }
+                self.button_screens.push(screen);
+            }
+        }
+        if self.button_screens.is_empty() {
+            self.button_screens = Self::default().button_screens;
+        }
+        for screen in &mut self.button_screens {
+            if screen.pages.is_empty() {
+                screen.pages.push(NexusPage::new("Page 1".into()));
+            }
+        }
+        if self.visible_screens().next().is_none() {
+            self.button_screens[0].hidden = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod nexus_config_tests {
+    use super::*;
+
+    #[test]
+    fn visibility_defaults_to_shown_and_survives_saving() {
+        let mut config: NexusConfig =
+            serde_json::from_str(r#"{"mode":"clock","pages":[{"name":"My page","buttons":[]}]}"#).unwrap();
+        config.normalize();
+        let clock = NexusScreen::BuiltIn(NexusMode::Clock);
+        assert!(config.is_visible(clock));
+        assert!(config.is_visible(NexusScreen::Custom(0)));
+
+        config.set_visible(clock, false);
+        config.set_visible(NexusScreen::Custom(0), false);
+        let restored: NexusConfig = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert!(!restored.is_visible(clock));
+        assert!(!restored.is_visible(NexusScreen::Custom(0)));
+        assert!(restored.is_visible(NexusScreen::BuiltIn(NexusMode::Media)));
+    }
+
+    #[test]
+    fn migrates_media_and_apps_to_pages_of_one_screen_and_keeps_other_screens() {
+        let mut config: NexusConfig = serde_json::from_str(
+            r#"{"pages":[{"name":"Media","buttons":[{"label":"Keep me"}]},{"name":"Apps"},{"name":"Work","hidden":true}]}"#,
+        )
+        .unwrap();
+        config.normalize();
+        assert_eq!(config.button_screens.len(), 2);
+        assert_eq!(config.button_screens[0].name, "Media");
+        assert_eq!(config.page(0, 0).unwrap().buttons[0].label, "Keep me");
+        assert_eq!(config.page(0, 1).unwrap().name, "Apps");
+        assert_eq!(config.button_screens[1].name, "Work");
+        assert!(!config.is_visible(NexusScreen::Custom(1)));
+        let restored: NexusConfig = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(restored, config);
+    }
 }
 
 fn button(label: &str, action: Action) -> NexusButton {
     NexusButton { label: label.into(), action, ..Default::default() }
 }
 
+fn next_nexus_page_button() -> NexusButton {
+    NexusButton {
+        label: "›".into(),
+        color: "#2a2a3a".into(),
+        text_color: "#00c8ff".into(),
+        action: Action::Page("next".into()),
+    }
+}
+
 impl Default for NexusConfig {
     fn default() -> Self {
-        let next = NexusButton {
-            label: "›".into(),
-            color: "#2a2a3a".into(),
-            text_color: "#00c8ff".into(),
-            action: Action::Page("next".into()),
-        };
+        let next = next_nexus_page_button();
         Self {
             mode: NexusMode::Buttons,
             brightness: 100,
+            hidden_screens: Vec::new(),
+            legacy_pages: Vec::new(),
             game_metrics: vec![
                 GameMetric::Fps,
                 GameMetric::Low1,
@@ -551,29 +742,33 @@ impl Default for NexusConfig {
                 GameMetric::GpuHotspot,
                 GameMetric::CpuTemp,
             ],
-            pages: vec![
-                NexusPage {
-                    name: "Media".into(),
-                    buttons: vec![
-                        button("Prev", Action::Media("previous".into())),
-                        button("Play", Action::Media("play_pause".into())),
-                        button("Next", Action::Media("next".into())),
-                        button("Vol -", Action::Media("volume_down".into())),
-                        button("Vol +", Action::Media("volume_up".into())),
-                        next.clone(),
-                    ],
-                },
-                NexusPage {
-                    name: "Apps".into(),
-                    buttons: vec![
-                        button("Terminal", Action::Command("konsole".into())),
-                        button("Files", Action::Command("dolphin".into())),
-                        button("Browser", Action::Url("https://github.com".into())),
-                        button("Screenshot", Action::Keys("print".into())),
-                        next,
-                    ],
-                },
-            ],
+            button_screens: vec![NexusButtonScreen {
+                name: "Media".into(),
+                hidden: false,
+                pages: vec![
+                    NexusPage {
+                        name: "Media".into(),
+                        buttons: vec![
+                            button("Prev", Action::Media("previous".into())),
+                            button("Play", Action::Media("play_pause".into())),
+                            button("Next", Action::Media("next".into())),
+                            button("Vol -", Action::Media("volume_down".into())),
+                            button("Vol +", Action::Media("volume_up".into())),
+                            next.clone(),
+                        ],
+                    },
+                    NexusPage {
+                        name: "Apps".into(),
+                        buttons: vec![
+                            button("Terminal", Action::Command("konsole".into())),
+                            button("Files", Action::Command("dolphin".into())),
+                            button("Browser", Action::Url("https://github.com".into())),
+                            button("Screenshot", Action::Keys("print".into())),
+                            next,
+                        ],
+                    },
+                ],
+            }],
         }
     }
 }
@@ -637,9 +832,7 @@ impl Config {
         if !self.profiles.contains_key(&self.active_profile) {
             self.active_profile = self.profiles.keys().next().unwrap().clone();
         }
-        if self.nexus.pages.is_empty() {
-            self.nexus.pages = NexusConfig::default().pages;
-        }
+        self.nexus.normalize();
         self.settings.min_fan_duty = self.settings.min_fan_duty.min(100);
         for profile in self.profiles.values_mut() {
             profile.ambilight.normalize();
