@@ -5,6 +5,10 @@ export struct Zone { id: string, name: string }
 export struct DeviceRow { name: string, detail: string, status: string, ok: bool }
 export struct NexusScreenRow { title: string, shown: bool, can-toggle: bool }
 export struct CurvePoint { t: float, d: float }
+export struct HistorySeries { tint: color, path: string }
+export struct HistoryChartData { series: [HistorySeries], ticks: [string] }
+export struct HistoryMarker { position: float, tint: color }
+export struct HistoryMetric { label: string, tint: color, range: string }
 export struct AmbilightDevice { id: string, name: string, px: float, py: float, tint: color, enabled: bool }
 
 // Conversions implemented in Rust.
@@ -197,6 +201,103 @@ component SliderRow inherits HorizontalLayout {
     Text { text: round(root.value) + root.unit; color: Theme.muted; width: 52px; horizontal-alignment: right; vertical-alignment: center; }
 }
 
+component HistoryPlot inherits Rectangle {
+    in property <HistoryChartData> data;
+    in property <[HistoryMarker]> markers;
+    in property <string> empty-text;
+    in property <[string]> time-ticks;
+    in property <bool> show-time: true;
+    in property <float> cursor: -1;
+    out property <float> hover-position: probe.has-hover && probe.width > 0px ? clamp(probe.mouse-x / probe.width, 0, 1) : -1;
+    background: #13141b;
+    border-radius: 8px;
+    min-height: 125px;
+    vertical-stretch: 1;
+    plot := Rectangle {
+        x: 50px;
+        y: 12px;
+        width: root.width - self.x - 16px;
+        height: root.height - self.y - (root.show-time ? 26px : 12px);
+        for tick[i] in root.data.ticks: Rectangle {
+            y: (plot.height - 1px) * i / 4;
+            height: 1px;
+            background: Theme.line;
+            Text {
+                x: -48px;
+                y: -7px;
+                width: 41px;
+                text: tick;
+                color: Theme.muted;
+                font-size: 11px;
+                horizontal-alignment: right;
+            }
+        }
+        for caption[i] in root.time-ticks: Rectangle {
+            x: (plot.width - 1px) * i / max(1, root.time-ticks.length - 1);
+            width: 1px;
+            background: Theme.line;
+            if root.show-time: Text {
+                x: clamp(-self.width / 2, -parent.x, plot.width - parent.x - self.width);
+                y: plot.height + 6px;
+                text: caption;
+                color: Theme.muted;
+                font-size: 11px;
+            }
+        }
+        for series in root.data.series: Path {
+            width: 100%;
+            height: 100%;
+            viewbox-width: 1000;
+            viewbox-height: 1000;
+            fit: fill;
+            commands: series.path;
+            stroke: series.tint;
+            stroke-width: 2px;
+        }
+        if root.data.series.length == 0: Text {
+            width: 100%;
+            height: 100%;
+            text: root.empty-text;
+            color: Theme.muted;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        for marker in root.markers: Rectangle {
+            x: (plot.width - 1px) * marker.position;
+            width: 1px;
+            background: marker.tint.with-alpha(0.55);
+            Rectangle {
+                x: -2px;
+                y: 0px;
+                width: 5px;
+                height: 5px;
+                border-radius: 2px;
+                background: marker.tint;
+            }
+        }
+        if root.cursor >= 0: Rectangle {
+            x: (plot.width - 1px) * root.cursor;
+            width: 1px;
+            background: #aeb1c1;
+        }
+        probe := TouchArea { }
+    }
+}
+
+component HistoryMetricReading inherits VerticalLayout {
+    in property <HistoryMetric> metric;
+    in property <string> value;
+    horizontal-stretch: 1;
+    spacing: 2px;
+    Text {
+        text: root.metric.label + "  " + root.value;
+        color: root.metric.tint;
+        font-size: 13px;
+        font-weight: 600;
+    }
+    Text { text: root.metric.range; color: Theme.muted; font-size: 11px; overflow: elide; }
+}
+
 component CurveEditor inherits Rectangle {
     in property <[CurvePoint]> points;
     in property <float> t-min;
@@ -325,6 +426,27 @@ export component AppWindow inherits Window {
     in property <[DeviceRow]> devices;
 
     // cooling
+    in-out property <int> cooling-tab;
+    in-out property <int> history-sensor;
+    in-out property <int> history-window: 2;
+    in-out property <bool> history-show-load: true;
+    in-out property <bool> history-show-rpm: true;
+    in-out property <float> history-cursor: -1;
+    in property <HistoryChartData> history-temps;
+    in property <HistoryChartData> history-load;
+    in property <HistoryChartData> history-rpm;
+    in property <[HistoryMarker]> history-markers;
+    in property <[HistoryMetric]> history-temp-metrics;
+    in property <[HistoryMetric]> history-load-metrics;
+    in property <[string]> history-temp-values;
+    in property <[string]> history-load-values;
+    in property <[string]> history-time-ticks;
+    in property <string> history-rpm-range;
+    in property <string> history-rpm-value;
+    in property <string> history-moment;
+    in property <string> history-status: "Loading readings…";
+    callback history-options-changed();
+    callback history-cursor-changed();
     in-out property <int> selected-channel;
     in property <string> channel-title;
     in property <bool> is-pump;
@@ -663,6 +785,14 @@ export component AppWindow inherits Window {
 
             // ======================================================== Cooling
             if root.page == 1: HorizontalLayout {
+                Segmented {
+                    width: 190px;
+                    items: ["Fan curves", "History"];
+                    current <=> root.cooling-tab;
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.page == 1: HorizontalLayout {
                 spacing: 16px;
                 Card {
                     title: "CHANNELS";
@@ -679,7 +809,7 @@ export component AppWindow inherits Window {
                     }
                     Rectangle { vertical-stretch: 1; horizontal-stretch: 1; }
                 }
-                Card {
+                if root.cooling-tab == 0: Card {
                     title: root.channel-title;
                     Segmented {
                         items: ["Quiet", "Balanced", "Performance", "Max", "Fixed", "Custom"];
@@ -728,6 +858,122 @@ export component AppWindow inherits Window {
                         }
                         Rectangle { vertical-stretch: 1; horizontal-stretch: 1; }
                         if !root.is-pump: Button { text: "Apply to all fans"; clicked => { root.apply-to-all-fans(); } }
+                    }
+                }
+                if root.cooling-tab == 1: Card {
+                    VerticalLayout {
+                        spacing: 8px;
+                        property <bool> compact: root.history-show-load && root.history-show-rpm;
+                        property <float> cursor-position: temps.hover-position >= 0 ? temps.hover-position
+                            : root.history-show-load && load.hover-position >= 0 ? load.hover-position
+                            : root.history-show-rpm ? rpm.hover-position : -1;
+                        changed cursor-position => {
+                            root.history-cursor = self.cursor-position;
+                            root.history-cursor-changed();
+                        }
+                        HorizontalLayout {
+                            height: 32px;
+                            spacing: 8px;
+                            Segmented {
+                                width: 230px;
+                                items: ["All", "Liquid", "CPU", "GPU"];
+                                current <=> root.history-sensor;
+                                selected => { root.history-options-changed(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            ComboBox {
+                                width: 125px;
+                                model: ["Last 5 min", "Last 15 min", "Last 30 min"];
+                                current-index <=> root.history-window;
+                                selected => { root.history-options-changed(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 18px;
+                            Label { text: "TEMPERATURE"; vertical-alignment: center; }
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                horizontal-alignment: right;
+                                overflow: elide;
+                                vertical-alignment: center;
+                                text: !root.connected ? "Cooling history is available while the daemon is running."
+                                    : root.history-status != "" ? root.history-status
+                                    : root.history-cursor >= 0 ? root.history-moment
+                                    : root.history-markers.length > 0 ? "Latest sample · Hover a marker for details"
+                                    : "Latest sample · Hover a chart to inspect";
+                                color: Theme.muted;
+                                font-size: 11px;
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 32px;
+                            spacing: 10px;
+                            for metric[i] in root.history-temp-metrics: HistoryMetricReading {
+                                metric: metric;
+                                value: root.history-temp-values[i];
+                            }
+                        }
+                        temps := HistoryPlot {
+                            min-height: parent.compact ? 92px : 125px;
+                            data: root.history-temps;
+                            markers: root.history-markers;
+                            empty-text: "No readings for the selected temperature.";
+                            time-ticks: root.history-time-ticks;
+                            show-time: !parent.compact;
+                            cursor: parent.cursor-position;
+                        }
+                        HorizontalLayout {
+                            height: 32px;
+                            spacing: 10px;
+                            CheckBox { text: "Show CPU/GPU load"; checked <=> root.history-show-load; }
+                            for metric[i] in root.history-show-load ? root.history-load-metrics : []: HistoryMetricReading {
+                                metric: metric;
+                                value: root.history-load-values[i];
+                            }
+                            if !root.history-show-load: Rectangle { horizontal-stretch: 1; }
+                        }
+                        load := HistoryPlot {
+                            visible: root.history-show-load;
+                            min-height: root.history-show-load ? (parent.compact ? 92px : 125px) : 0px;
+                            max-height: root.history-show-load ? 10000px : 0px;
+                            data: root.history-load;
+                            markers: root.history-markers;
+                            empty-text: "No CPU or GPU load readings yet.";
+                            time-ticks: root.history-time-ticks;
+                            show-time: !parent.compact;
+                            cursor: parent.cursor-position;
+                        }
+                        HorizontalLayout {
+                            height: 32px;
+                            spacing: 10px;
+                            CheckBox { text: "Show RPM"; checked <=> root.history-show-rpm; }
+                            if root.history-show-rpm: Label { text: root.channel-title; vertical-alignment: center; }
+                            if root.history-show-rpm: Text {
+                                text: root.history-rpm-value;
+                                color: Theme.ok;
+                                font-size: 13px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            if root.history-show-rpm: Text {
+                                text: root.history-rpm-range;
+                                color: Theme.muted;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        rpm := HistoryPlot {
+                            visible: root.history-show-rpm;
+                            min-height: root.history-show-rpm ? (parent.compact ? 92px : 125px) : 0px;
+                            max-height: root.history-show-rpm ? 10000px : 0px;
+                            data: root.history-rpm;
+                            markers: root.history-markers;
+                            empty-text: "No RPM readings for this channel.";
+                            time-ticks: root.history-time-ticks;
+                            cursor: parent.cursor-position;
+                        }
                     }
                 }
             }

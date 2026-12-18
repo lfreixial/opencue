@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Action, Config, NexusScreen};
-use crate::telemetry::Telemetry;
+use crate::telemetry::{CoolingHistory, Telemetry};
 
 pub fn socket_path() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
@@ -21,6 +21,7 @@ pub fn socket_path() -> PathBuf {
 #[serde(tag = "cmd", content = "arg", rename_all = "snake_case")]
 pub enum Request {
     Telemetry,
+    CoolingHistory,
     GetConfig,
     SetConfig(Box<Config>),
     SetProfile(String),
@@ -53,6 +54,7 @@ pub enum Request {
 pub enum Response {
     Ok,
     Telemetry(Box<Telemetry>),
+    CoolingHistory(CoolingHistory),
     Config(Box<Config>),
     AmbilightPreview(Option<Box<crate::ambilight::CaptureState>>),
     Error(String),
