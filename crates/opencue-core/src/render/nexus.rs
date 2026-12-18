@@ -525,11 +525,25 @@ fn agents(img: &mut RgbaImage, f: &Fonts, state: &AgentsState, pressed: Option<u
         let label_w = f.text_width(label, 11.0);
         if let Some(a) = tile.agent {
             f.draw(img, label, 11.0, x, 35.0, color);
-            // The app and machine, or as much as fits whole: the machine matters more.
+            // The app, machine and context window, or as much as fits whole: the machine matters
+            // most, then the context.
             let app = app_name(&a.app);
-            let details = match &a.machine {
-                Some(m) => vec![format!("· {app} @ {m}"), format!("@ {m}")],
-                None => vec![format!("· {app}")],
+            let details = match (&a.machine, a.context) {
+                (Some(m), Some(c)) => {
+                    let (c, used) = (c.label(), c.used_label());
+                    vec![
+                        format!("· {app} @ {m} · {c}"),
+                        format!("@ {m} · {c}"),
+                        format!("@ {m} · {used}"),
+                        format!("@ {m}"),
+                    ]
+                }
+                (Some(m), None) => vec![format!("· {app} @ {m}"), format!("@ {m}")],
+                (None, Some(c)) => {
+                    let (c, used) = (c.label(), c.used_label());
+                    vec![format!("· {app} · {c}"), format!("· {c}"), format!("· {used}"), format!("· {app}")]
+                }
+                (None, None) => vec![format!("· {app}")],
             };
             let rest = w - 16.0 - label_w - 5.0;
             if let Some(d) = details.iter().find(|d| f.text_width(d, 10.0) <= rest) {
@@ -661,6 +675,7 @@ fn cover(path: &str) -> Option<RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::telemetry::ContextWindow;
 
     #[test]
     fn every_screen_highlights_its_own_dot() {
@@ -790,7 +805,7 @@ mod tests {
     }
 
     fn agent(terminal: &str, status: AgentStatus) -> Agent {
-        Agent { terminal: terminal.into(), name: terminal.into(), app: "codex".into(), machine: None, status }
+        Agent { terminal: terminal.into(), name: terminal.into(), app: "codex".into(), status, ..Default::default() }
     }
 
     fn usage_provider() -> UsageProvider {
@@ -848,6 +863,7 @@ mod tests {
             t.agents.agents = (0..n)
                 .map(|i| Agent {
                     machine: (i == 1).then(|| "server".into()),
+                    context: (i < 2).then_some(ContextWindow { used: 41_000, size: 1_000_000 }),
                     ..agent(&format!("a-very-long-agent-name-{i}"), [AgentStatus::Working, AgentStatus::Done][i % 2])
                 })
                 .collect();

@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use opencue_core::telemetry::{Agent, AgentStatus, UsageProvider, UsageWindow};
+use opencue_core::telemetry::{Agent, AgentStatus, ContextWindow, UsageProvider, UsageWindow};
 use serde_json::Value;
 
 use crate::actions;
@@ -180,10 +180,180 @@ impl Terminals {
                         AgentStatus::Done if seen(t) => AgentStatus::Idle,
                         other => other,
                     },
+                    context: None,
                 })
             })
             .collect()
     }
+
+    /// The agents, each with how full its context window is where this computer can tell.
+    pub fn agents_with_context(&self) -> Vec<Agent> {
+        let mut agents = self.agents();
+        for agent in agents.iter_mut().filter(|a| a.machine.is_none()) {
+            let Some(t) = self.0.iter().find(|t| t["address"].as_str() == Some(&agent.terminal)) else { continue };
+            agent.context = match agent.app.as_str() {
+                "claude-code" | "claude" => {
+                    t["foreground"]["pid"].as_u64().and_then(|pid| claude_context(&home().join(".claude"), pid))
+                }
+                "codex" => {
+                    let locks = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+                    text(&t["foreground"]["cwd"]).and_then(|cwd| codex_context(&codex_home(), &locks, cwd))
+                }
+                _ => None,
+            };
+        }
+        agents
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Context windows
+
+/// How much of a transcript's end is read for its latest reply: tool output can make lines long.
+const TRANSCRIPT_TAIL: u64 = 1 << 20;
+
+/// The context window of the Claude Code process `pid`, from its session file and transcript.
+pub fn claude_context(claude_dir: &Path, pid: u64) -> Option<ContextWindow> {
+    let session: Value =
+        serde_json::from_slice(&std::fs::read(claude_dir.join(format!("sessions/{pid}.json"))).ok()?).ok()?;
+    let id = text(&session["sessionId"])?;
+    if id.contains(['/', '\\']) || id.starts_with('.') {
+        return None;
+    }
+    let transcript = std::fs::read_dir(claude_dir.join("projects"))
+        .ok()?
+        .flatten()
+        .map(|dir| dir.path().join(format!("{id}.jsonl")))
+        .find(|p| p.is_file())?;
+    latest_context(&read_tail(&transcript, TRANSCRIPT_TAIL).ok()?)
+}
+
+fn read_tail(path: &Path, max: u64) -> std::io::Result<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(max)))?;
+    let mut out = Vec::new();
+    file.read_to_end(&mut out)?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// The context of the latest reply in the main conversation (sub-agents keep their own) of a
+/// Claude Code transcript: everything the model was sent for it, cached or not.
+pub fn latest_context(transcript: &str) -> Option<ContextWindow> {
+    transcript.lines().rev().find_map(|line| {
+        if !line.contains("\"assistant\"") {
+            return None;
+        }
+        let v: Value = serde_json::from_str(line).ok()?;
+        if v["type"] != "assistant" || v["isSidechain"] == true {
+            return None;
+        }
+        let usage = &v["message"]["usage"];
+        let used: u64 = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+            .iter()
+            .filter_map(|k| usage[*k].as_u64())
+            .sum();
+        // Synthetic messages (an interruption, an API error) carry no usage.
+        (used > 0).then(|| ContextWindow { used, size: context_size(text(&v["message"]["model"]).unwrap_or("")) })
+    })
+}
+
+/// The context window of a Claude model: 1M from Opus 4.6 and Sonnet 4.6 on, 200k before.
+fn context_size(model: &str) -> u64 {
+    let older = model.starts_with("claude-3")
+        || ["haiku-4", "opus-4-0", "opus-4-1", "opus-4-5", "sonnet-4-0", "sonnet-4-5", "opus-4-2", "sonnet-4-2"]
+            .iter()
+            .any(|m| model.contains(m));
+    if older { 200_000 } else { 1_000_000 }
+}
+
+/// The context window of the Codex session open in `cwd`.
+///
+/// Codex's terminal hands its session to a shared `codex app-server`, so the terminal's process
+/// says nothing about which one it is. The server holds a lock on each session it has open
+/// (`thread-writer-locks/<id>.lock`); the open session whose folder is `cwd` is the agent's. Two
+/// open in the same folder can't be told apart, and then nothing is shown rather than a guess.
+pub fn codex_context(codex_dir: &Path, proc_locks: &str, cwd: &str) -> Option<ContextWindow> {
+    use std::os::unix::fs::MetadataExt;
+    let held: Vec<u64> = proc_locks.lines().filter_map(held_lock).collect();
+    let open: Vec<String> = std::fs::read_dir(codex_dir.join("thread-writer-locks"))
+        .ok()?
+        .flatten()
+        .filter(|e| e.metadata().is_ok_and(|m| held.contains(&m.ino())))
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".lock").map(str::to_string))
+        .collect();
+    if open.is_empty() {
+        return None;
+    }
+    let mut here = rollouts(&codex_dir.join("sessions"))
+        .into_iter()
+        .filter(|path| {
+            let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("");
+            open.iter().any(|id| name.ends_with(&format!("-{id}")))
+        })
+        .filter(|path| rollout_cwd(path).as_deref() == Some(cwd));
+    let rollout = here.next()?;
+    if here.next().is_some() {
+        return None;
+    }
+    latest_codex_context(&read_tail(&rollout, TRANSCRIPT_TAIL).ok()?)
+}
+
+/// The inode of a file someone holds a lock on, from a line of /proc/locks such as
+/// "25: FLOCK  ADVISORY  WRITE 46992 00:23:3275176 0 EOF". A waiter's line ("25: -> FLOCK") is
+/// skipped. The device isn't compared: on btrfs, /proc/locks names the filesystem's device and
+/// stat a subvolume's, and the inode is only matched against Codex's few lock files.
+fn held_lock(line: &str) -> Option<u64> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.get(1) == Some(&"->") {
+        return None;
+    }
+    fields.get(5)?.rsplit(':').next()?.parse().ok()
+}
+
+/// Codex's session files: sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl.
+fn rollouts(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut dirs = vec![(dir.to_path_buf(), 0)];
+    while let Some((dir, depth)) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() && depth < 3 => dirs.push((path, depth + 1)),
+                Ok(t) if t.is_file() && path.extension().is_some_and(|e| e == "jsonl") => found.push(path),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// The folder a Codex session was started in, from its first line; a sub-agent's counts as none.
+fn rollout_cwd(path: &Path) -> Option<String> {
+    let mut first = String::new();
+    BufReader::new(std::fs::File::open(path).ok()?).read_line(&mut first).ok()?;
+    let v: Value = serde_json::from_str(&first).ok()?;
+    let meta = &v["payload"];
+    if v["type"] != "session_meta" || meta["thread_source"].as_str().is_some_and(|s| s != "user") {
+        return None;
+    }
+    text(&meta["cwd"]).map(str::to_string)
+}
+
+/// The context of the latest turn in a Codex rollout: its last `token_count` event that has
+/// numbers (some carry only rate limits).
+pub fn latest_codex_context(rollout: &str) -> Option<ContextWindow> {
+    rollout.lines().rev().find_map(|line| {
+        if !line.contains("\"token_count\"") {
+            return None;
+        }
+        let v: Value = serde_json::from_str(line).ok()?;
+        let info = &v["payload"]["info"];
+        let used = info["last_token_usage"]["total_tokens"].as_u64()?;
+        let size = info["model_context_window"].as_u64()?;
+        (v["payload"]["type"] == "token_count").then_some(ContextWindow { used, size })
+    })
 }
 
 /// Whether the agent's latest turn has been looked at in herdr's window.
@@ -381,8 +551,12 @@ fn claude_credentials() -> PathBuf {
         .join(".credentials.json")
 }
 
+fn codex_home() -> PathBuf {
+    std::env::var_os("CODEX_HOME").map_or_else(|| home().join(".codex"), PathBuf::from)
+}
+
 fn codex_auth() -> PathBuf {
-    std::env::var_os("CODEX_HOME").map_or_else(|| home().join(".codex"), PathBuf::from).join("auth.json")
+    codex_home().join("auth.json")
 }
 
 fn fetch_claude() -> Result<Vec<UsageWindow>> {
@@ -471,6 +645,110 @@ mod tests {
         format!(
             r#"{{"jsonrpc":"2.0","method":"event","params":{{"data":{data},"seq":2,"terminal":"{terminal}","type":"{kind}"}}}}"#
         )
+    }
+
+    #[test]
+    fn context_from_the_latest_main_reply() {
+        let reply = |sidechain: bool, model: &str, cached: u64| {
+            serde_json::json!({
+                "type": "assistant", "isSidechain": sidechain,
+                "message": { "model": model, "usage": {
+                    "input_tokens": 2, "cache_creation_input_tokens": 721, "cache_read_input_tokens": cached,
+                    "output_tokens": 317,
+                }},
+            })
+            .to_string()
+        };
+        let transcript = [
+            reply(false, "claude-opus-5-5", 30_000),
+            r#"{"type":"user","message":{"content":"assistant"}}"#.into(),
+            reply(false, "claude-opus-5-5", 40_101),
+            reply(true, "claude-haiku-5-5", 90_000),
+            // An interruption: no usage.
+            r#"{"type":"assistant","isSidechain":false,"message":{"model":"<synthetic>","usage":{"input_tokens":0}}}"#
+                .into(),
+            r#"{"type":"assistant","message":{"content":"half a line cut by the tail read"#.into(),
+        ]
+        .join("\n");
+        assert_eq!(latest_context(&transcript), Some(ContextWindow { used: 40_824, size: 1_000_000 }));
+        assert_eq!(latest_context(&reply(false, "claude-haiku-4-5", 5)).unwrap().size, 200_000);
+        assert_eq!(latest_context(&reply(false, "claude-sonnet-4-20250514", 5)).unwrap().size, 200_000);
+        assert_eq!(latest_context(&reply(false, "claude-sonnet-4-6", 5)).unwrap().size, 1_000_000);
+        assert_eq!(latest_context(""), None);
+    }
+
+    #[test]
+    fn codex_context_from_the_latest_token_count() {
+        let count = |info: &str| format!(r#"{{"type":"event_msg","payload":{{"type":"token_count","info":{info}}}}}"#);
+        let rollout = [
+            count(r#"{"last_token_usage":{"total_tokens":90000},"model_context_window":475000}"#),
+            count(
+                r#"{"last_token_usage":{"input_tokens":113920,"total_tokens":113991},"model_context_window":475000}"#,
+            ),
+            // Rate limits only.
+            count("null"),
+            r#"{"type":"response_item","payload":{"type":"message","content":"token_count"}}"#.into(),
+        ]
+        .join("\n");
+        assert_eq!(latest_codex_context(&rollout), Some(ContextWindow { used: 113_991, size: 475_000 }));
+        assert_eq!(latest_codex_context(""), None);
+    }
+
+    #[test]
+    fn proc_locks_lines() {
+        assert_eq!(held_lock("25: FLOCK  ADVISORY  WRITE 46992 00:23:3275176 0 EOF"), Some(3275176));
+        assert_eq!(held_lock("32: -> FLOCK  ADVISORY  WRITE 46432 00:23:3275191 0 EOF"), None);
+        assert_eq!(held_lock("10: POSIX  ADVISORY  READ 1955 103:02:119 128 128"), Some(119));
+        assert_eq!(held_lock(""), None);
+    }
+
+    #[test]
+    fn context_of_the_codex_session_open_in_a_folder() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("opencue-codex-{}", std::process::id()));
+        let day = dir.join("sessions/2026/12/11");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::create_dir_all(dir.join("thread-writer-locks")).unwrap();
+        let session = |id: &str, cwd: &str, used: u64| {
+            let meta =
+                format!(r#"{{"type":"session_meta","payload":{{"id":"{id}","cwd":"{cwd}","thread_source":"user"}}}}"#);
+            let count = format!(
+                r#"{{"type":"event_msg","payload":{{"type":"token_count","info":{{"last_token_usage":{{"total_tokens":{used}}},"model_context_window":475000}}}}}}"#
+            );
+            std::fs::write(day.join(format!("rollout-2026-12-11T22-14-35-{id}.jsonl")), format!("{meta}\n{count}\n"))
+                .unwrap();
+            let lock = dir.join(format!("thread-writer-locks/{id}.lock"));
+            std::fs::write(&lock, "").unwrap();
+            // A device unlike the file's, as btrfs reports.
+            format!("1: FLOCK  ADVISORY  WRITE 1 00:23:{} 0 EOF\n", std::fs::metadata(&lock).unwrap().ino())
+        };
+        let a = session("aaa", "/src/one", 1000);
+        let b = session("bbb", "/src/two", 2000);
+        let _closed = session("ccc", "/src/three", 3000);
+        let locks = format!("{a}{b}");
+        assert_eq!(codex_context(&dir, &locks, "/src/two"), Some(ContextWindow { used: 2000, size: 475_000 }));
+        // Not open, or not held by anyone.
+        assert_eq!(codex_context(&dir, &locks, "/src/three"), None);
+        assert_eq!(codex_context(&dir, "", "/src/one"), None);
+        // Two open in one folder: no guess.
+        let d = session("ddd", "/src/one", 4000);
+        assert_eq!(codex_context(&dir, &format!("{locks}{d}"), "/src/one"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn context_of_a_claude_process() {
+        let dir = std::env::temp_dir().join(format!("opencue-context-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sessions")).unwrap();
+        std::fs::create_dir_all(dir.join("projects/-home-me-src")).unwrap();
+        std::fs::write(dir.join("sessions/42.json"), r#"{"pid":42,"sessionId":"abc"}"#).unwrap();
+        let line = r#"{"type":"assistant","message":{"model":"claude-opus-5-5","usage":{"input_tokens":1000}}}"#;
+        std::fs::write(dir.join("projects/-home-me-src/abc.jsonl"), line).unwrap();
+        assert_eq!(claude_context(&dir, 42), Some(ContextWindow { used: 1000, size: 1_000_000 }));
+        assert_eq!(claude_context(&dir, 43), None);
+        std::fs::write(dir.join("sessions/44.json"), r#"{"sessionId":"../x"}"#).unwrap();
+        assert_eq!(claude_context(&dir, 44), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

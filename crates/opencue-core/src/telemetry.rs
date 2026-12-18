@@ -91,6 +91,44 @@ pub struct Agent {
     /// The machine it runs on, when it is not this computer.
     pub machine: Option<String>,
     pub status: AgentStatus,
+    /// How full its context window is, when the agent's session can be read from here.
+    pub context: Option<ContextWindow>,
+}
+
+/// Tokens in an agent's context and the most its model takes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextWindow {
+    pub used: u64,
+    pub size: u64,
+}
+
+impl ContextWindow {
+    /// "41k/1M".
+    pub fn label(self) -> String {
+        format!("{}/{}", tokens(self.used), tokens(self.size))
+    }
+
+    /// "41k": the tokens used alone, where "41k/1M" doesn't fit.
+    pub fn used_label(self) -> String {
+        tokens(self.used)
+    }
+}
+
+/// A token count, short: "950", "41k", "1M", "1.2M".
+fn tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..999_500 => format!("{}k", (n + 500) / 1_000),
+        _ => {
+            let tenths = (n + 50_000) / 100_000;
+            if tenths.is_multiple_of(10) {
+                format!("{}M", tenths / 10)
+            } else {
+                format!("{}.{}M", tenths / 10, tenths % 10)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -201,5 +239,19 @@ pub fn unix_ms() -> u64 {
 impl Telemetry {
     pub fn pump_rpm(&self) -> Option<u16> {
         self.channels.get("pump").and_then(|c| c.rpm)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ContextWindow;
+
+    #[test]
+    fn context_window_labels() {
+        let label = |used, size| ContextWindow { used, size }.label();
+        assert_eq!(label(950, 200_000), "950/200k");
+        assert_eq!(label(40_822, 1_000_000), "41k/1M");
+        assert_eq!(label(999_700, 1_000_000), "1M/1M");
+        assert_eq!(label(1_234_000, 2_000_000), "1.2M/2M");
     }
 }
