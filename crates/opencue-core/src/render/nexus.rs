@@ -402,18 +402,15 @@ pub struct AgentTile<'a> {
     pub more: Vec<&'a Agent>,
 }
 
-/// The agents screen's tiles, left to right. Agents keep herdr's order while they all fit, so a
-/// tile stays where it was; otherwise the ones that need attention come first.
+/// The agents screen's tiles, left to right: those waiting for the person first (a question,
+/// then a finished turn nobody has looked at), then working, then idle; herdr's order within
+/// each. Those that don't fit go in a "+N more" tile at the end.
 pub fn agent_tiles(state: &AgentsState) -> Vec<AgentTile<'_>> {
     let x1 = if state.usage.is_empty() { WIDTH as i32 - GAP } else { USAGE_X0 - 2 * GAP };
     let fits = (x1 / (AGENT_MIN_W + GAP)).max(1) as usize;
     let mut agents: Vec<&Agent> = state.agents.iter().collect();
-    let more = if agents.len() > fits {
-        agents.sort_by_key(|a| a.status);
-        agents.split_off(fits - 1)
-    } else {
-        Vec::new()
-    };
+    agents.sort_by_key(|a| a.status);
+    let more = if agents.len() > fits { agents.split_off(fits - 1) } else { Vec::new() };
     let n = agents.len() + usize::from(!more.is_empty());
     let w = (x1 - GAP - GAP * (n as i32 - 1)) / n.max(1) as i32;
     let x = |i: usize| GAP + i as i32 * (w + GAP);
@@ -820,14 +817,31 @@ mod tests {
     }
 
     #[test]
-    fn agent_tiles_keep_order_when_they_fit_and_put_attention_first_when_not() {
+    fn agent_tiles_put_waiting_first_then_working_then_idle() {
         let mut state = AgentsState {
-            agents: vec![agent("t1", AgentStatus::Idle), agent("t2", AgentStatus::Blocked)],
+            agents: vec![
+                agent("t1", AgentStatus::Idle),
+                agent("t2", AgentStatus::Working),
+                agent("t3", AgentStatus::Blocked),
+            ],
             usage: vec![usage_provider()],
             ..Default::default()
         };
+        let order = |state: &AgentsState| {
+            agent_tiles(state).iter().filter_map(|t| t.agent).map(|a| a.terminal.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(&state), ["t3", "t2", "t1"]);
+        // herdr's order within a status; a finished turn waits for the person too.
+        state.agents = vec![
+            agent("t1", AgentStatus::Working),
+            agent("t2", AgentStatus::Idle),
+            agent("t3", AgentStatus::Done),
+            agent("t4", AgentStatus::Working),
+        ];
+        assert_eq!(order(&state), ["t3", "t1", "t4", "t2"]);
+
+        state.agents = vec![agent("t1", AgentStatus::Idle), agent("t2", AgentStatus::Blocked)];
         let tiles = agent_tiles(&state);
-        assert_eq!(tiles.iter().map(|t| t.agent.unwrap().terminal.as_str()).collect::<Vec<_>>(), ["t1", "t2"]);
         assert!(tiles.last().unwrap().x1 < USAGE_X0);
         assert_eq!(agent_control_at(0, &state), Some(0));
         assert_eq!(agent_control_at(tiles[1].x0 as u16 + 5, &state), Some(1));
