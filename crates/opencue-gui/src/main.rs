@@ -23,11 +23,12 @@ use opencue_core::gamestats::{self, MangoHudStatus};
 use opencue_core::ipc::{Client, Request, Response};
 use opencue_core::lighting::{self, hsv};
 use opencue_core::render::{self, fmt_temp, lcd::Frame};
-use opencue_core::telemetry::Telemetry;
+use opencue_core::telemetry::{CoolingHistory, Telemetry};
 use slint::{
     Color, ComponentHandle, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel,
 };
 
+mod cooling_history;
 mod screenshot;
 mod tray;
 mod update;
@@ -79,6 +80,8 @@ struct App {
     clock: lighting::EffectClock,
     /// Width / height of the curve editor's graph area.
     curve_aspect: f32,
+    cooling_history: Option<CoolingHistory>,
+    cooling_history_visible: Arc<AtomicBool>,
     lcd_anim: Option<LcdAnim>,
     lcd_loading: Option<String>,
     curve_points: Rc<VecModel<CurvePoint>>,
@@ -213,11 +216,13 @@ fn send(client: &mut Option<Client>, req: &Request) {
 
 /// Polls telemetry once a second (and the config when the daemon reports it changed).
 fn spawn_poller(ui: slint::Weak<AppWindow>) {
-    let preview_visible = with_app(|app| app.ambilight_preview_visible.clone());
+    let (preview_visible, history_visible) =
+        with_app(|app| (app.ambilight_preview_visible.clone(), app.cooling_history_visible.clone()));
     thread::spawn(move || {
         let mut client: Option<Client> = None;
         let mut last_rev: Option<u64> = None;
         let mut next_telemetry = Instant::now();
+        let mut next_history = next_telemetry;
         let mut preview_sequence = u64::MAX;
         loop {
             if client.is_none() {
@@ -248,6 +253,33 @@ fn spawn_poller(ui: slint::Weak<AppWindow>) {
                 }
                 let connected = tel.is_some();
                 let _ = ui.upgrade_in_event_loop(move |ui| on_poll(&ui, connected, tel, cfg));
+                if !connected || !history_visible.load(Ordering::Relaxed) {
+                    next_history = started;
+                } else if started >= next_history
+                    && let Some(c) = client.as_mut()
+                {
+                    next_history = started + Duration::from_secs(4);
+                    let history = match c.request(&Request::CoolingHistory) {
+                        Ok(Response::CoolingHistory(history)) => Ok(history),
+                        Ok(Response::Error(_)) => Err("Cooling history requires a newer OpenCUE daemon."),
+                        _ => {
+                            client = None;
+                            Err("Couldn’t load cooling history.")
+                        }
+                    };
+                    let _ = ui.upgrade_in_event_loop(move |ui| match history {
+                        Ok(history) => {
+                            with_app(|app| app.cooling_history = Some(history));
+                            sync_cooling_history(&ui);
+                            ui.set_history_status("".into());
+                        }
+                        Err(message) => {
+                            with_app(|app| app.cooling_history = None);
+                            sync_cooling_history(&ui);
+                            ui.set_history_status(ss(message));
+                        }
+                    });
+                }
             }
             let preview = preview_visible.load(Ordering::Relaxed);
             if preview && let Some(c) = client.as_mut() {
@@ -274,9 +306,13 @@ fn spawn_poller(ui: slint::Weak<AppWindow>) {
 }
 
 fn on_poll(ui: &AppWindow, connected: bool, tel: Option<Telemetry>, cfg: Option<Config>) {
+    let disconnected = ui.get_connected() && !connected;
     let reload = with_app(|app| {
         let was = app.connected;
         app.connected = connected;
+        if was && !connected {
+            app.cooling_history = None;
+        }
         if let Some(mut t) = tel {
             if t.ambilight.active && t.ambilight.frame.is_none() && app.tel.ambilight.frame.is_some() {
                 // This sequence describes the retained pixels, until the preview feed replaces them.
@@ -297,6 +333,10 @@ fn on_poll(ui: &AppWindow, connected: bool, tel: Option<Telemetry>, cfg: Option<
         }
     });
     ui.set_connected(connected);
+    if disconnected {
+        sync_cooling_history(ui);
+        ui.set_history_status(ss("Loading readings…"));
+    }
     if reload {
         sync_all(ui);
     }
@@ -501,6 +541,14 @@ fn sync_ambilight(ui: &AppWindow) {
 
 fn selected_channel(ui: &AppWindow) -> &'static str {
     CHANNELS[(ui.get_selected_channel().max(0) as usize).min(CHANNELS.len() - 1)]
+}
+
+fn sync_cooling_history(ui: &AppWindow) {
+    with_app(|app| {
+        let empty = CoolingHistory::default();
+        let history = app.cooling_history.as_ref().unwrap_or(&empty);
+        cooling_history::sync(ui, history, selected_channel(ui), app.cfg.settings.fahrenheit);
+    });
 }
 
 fn sync_cooling(ui: &AppWindow) {
@@ -1315,6 +1363,8 @@ fn create_gui(args: &[String], screenshot: Option<(String, String)>, has_tray: b
             last_edit: Instant::now() - Duration::from_secs(60),
             clock: lighting::EffectClock::default(),
             curve_aspect: 2.0,
+            cooling_history: None,
+            cooling_history_visible: Arc::new(AtomicBool::new(false)),
             lcd_anim: None,
             lcd_loading: None,
             curve_points,
@@ -1416,7 +1466,24 @@ fn create_gui(args: &[String], screenshot: Option<(String, String)>, has_tray: b
 
     // -- cooling
     let w = ui.as_weak();
-    ui.on_channel_selected(move |_| sync_cooling(&w.unwrap()));
+    ui.on_history_options_changed(move || sync_cooling_history(&w.unwrap()));
+    let w = ui.as_weak();
+    ui.on_history_cursor_changed(move || {
+        let ui = w.unwrap();
+        with_app(|app| {
+            if let Some(history) = &app.cooling_history {
+                cooling_history::sync_readout(&ui, history, selected_channel(&ui), app.cfg.settings.fahrenheit);
+            }
+        });
+    });
+    let w = ui.as_weak();
+    ui.on_channel_selected(move |_| {
+        let ui = w.unwrap();
+        sync_cooling(&ui);
+        if ui.get_cooling_tab() == 1 {
+            sync_cooling_history(&ui);
+        }
+    });
     let w = ui.as_weak();
     ui.on_fan_mode_changed(move |i| {
         let ui = w.unwrap();
@@ -2110,6 +2177,9 @@ fn create_gui(args: &[String], screenshot: Option<(String, String)>, has_tray: b
     let screen_timer = Timer::default();
     screen_timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
         let Some(ui) = w.upgrade() else { return };
+        let history_visible =
+            ui.get_page() == 1 && ui.get_cooling_tab() == 1 && ui.window().is_visible() && !ui.window().is_minimized();
+        with_app(|app| app.cooling_history_visible.store(history_visible, Ordering::Relaxed));
         match ui.get_page() {
             3 if with_app(|a| a.lcd_anim.is_none()) => refresh_lcd_preview(&ui),
             4 => refresh_nexus_preview(&ui),
@@ -2125,6 +2195,7 @@ fn create_gui(args: &[String], screenshot: Option<(String, String)>, has_tray: b
     }
 
     sync_all(&ui);
+    sync_cooling_history(&ui);
     if let (Some((_, out)), Some(window)) = (screenshot, offscreen) {
         // Fill in live data synchronously, since there's no event loop off-screen.
         if let Ok(mut c) = Client::connect() {
