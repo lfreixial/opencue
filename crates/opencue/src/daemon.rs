@@ -30,7 +30,10 @@ use opencue_core::ipc::{Request, Response, socket_path};
 use opencue_core::lighting::{self, EffectClock};
 use opencue_core::render;
 use opencue_core::sensors::{SensorReader, SystemSensors};
-use opencue_core::telemetry::{ChannelState, DeviceState, LightingZone, Telemetry};
+use opencue_core::telemetry::{
+    COOLING_SAMPLE_MS, ChannelState, CoolingEvent, CoolingEventKind, CoolingHistory, CoolingHistoryBuffer,
+    CoolingSample, DeviceState, LightingZone, Telemetry, unix_ms,
+};
 
 use crate::{actions, agents, discord, media};
 
@@ -48,6 +51,7 @@ pub struct Shared {
     config: RwLock<Config>,
     rev: AtomicU64,
     telemetry: Mutex<Telemetry>,
+    cooling_history: Mutex<CoolingHistoryBuffer>,
     stop: Arc<AtomicBool>,
     rescan: AtomicBool,
     nexus_screen: Mutex<Screen>,
@@ -101,6 +105,44 @@ impl Shared {
         snapshot
     }
 
+    fn sample_cooling(&self) {
+        let valid_load = |load: &f32| (0.0..=100.0).contains(load);
+        let mut sample = self.telemetry(|t| CoolingSample {
+            at_ms: 0,
+            liquid_temp: t.liquid_temp.filter(|v| v.is_finite()),
+            cpu_temp: t.system.cpu_temp.filter(|v| v.is_finite()),
+            gpu_temp: t.system.gpu_temp.filter(|v| v.is_finite()),
+            cpu_load: t.system.cpu_load.filter(valid_load),
+            gpu_load: t.system.gpu_load.filter(valid_load),
+            rpm: t.channels.iter().filter_map(|(id, c)| c.rpm.map(|rpm| (id.clone(), rpm))).collect(),
+        });
+        let mut history = self.cooling_history.lock().unwrap();
+        sample.at_ms = unix_ms();
+        history.push_sample(sample);
+    }
+
+    fn cooling_history(&self) -> CoolingHistory {
+        let mut history = self.cooling_history.lock().unwrap();
+        history.snapshot(unix_ms())
+    }
+
+    fn record_cooling_event(&self, kind: CoolingEventKind) {
+        let mut history = self.cooling_history.lock().unwrap();
+        history.push_event(CoolingEvent { at_ms: unix_ms(), kind });
+    }
+
+    fn update_cooling_override(&self, t: &mut Telemetry, cpu_temp: Option<f32>, liquid_temp: Option<f32>) {
+        let emergency = cpu_temp.is_some() || liquid_temp.is_some();
+        if t.emergency != emergency {
+            self.record_cooling_event(if emergency {
+                CoolingEventKind::FullSpeedStarted { cpu_temp, liquid_temp }
+            } else {
+                CoolingEventKind::FullSpeedEnded
+            });
+            t.emergency = emergency;
+        }
+    }
+
     fn ambilight_preview(&self, after: u64) -> Option<Box<opencue_core::ambilight::CaptureState>> {
         self.telemetry(|t| (t.ambilight.sequence != after).then(|| Box::new(t.ambilight.clone())))
     }
@@ -114,12 +156,22 @@ impl Shared {
         if let Err(e) = cfg.save() {
             log::error!("cannot save config: {e}");
         }
+        self.apply_config(cfg);
+    }
+
+    fn apply_config(&self, cfg: Config) {
         let mut previous = self.config.write().unwrap();
         let mut screen = self.nexus_screen.lock().unwrap();
         if previous.nexus.mode != cfg.nexus.mode {
             screen.mode = cfg.nexus.mode;
         }
         screen.reconcile(&cfg.nexus);
+        if previous.active_profile != cfg.active_profile {
+            self.record_cooling_event(CoolingEventKind::ActiveProfileChanged {
+                from: previous.active_profile.clone(),
+                to: cfg.active_profile.clone(),
+            });
+        }
         *previous = cfg;
         self.rev.fetch_add(1, Ordering::Release);
     }
@@ -351,8 +403,9 @@ fn commander_core_loop(sh: &Shared, cc: &CommanderCore, zones: &[(u8, String)]) 
                 }
             }
             liquid = st.liquid_temp;
-            let emergency = liquid.is_some_and(|t| t >= cfg.settings.critical_liquid_temp)
-                || sys.cpu_temp.is_some_and(|t| t >= cfg.settings.critical_cpu_temp);
+            let critical_liquid = liquid.filter(|&t| t >= cfg.settings.critical_liquid_temp);
+            let critical_cpu = sys.cpu_temp.filter(|&t| t >= cfg.settings.critical_cpu_temp);
+            let emergency = critical_liquid.is_some() || critical_cpu.is_some();
             let mut duties = BTreeMap::new();
             for &ch in &fans {
                 let pump = ch == 0;
@@ -370,7 +423,7 @@ fn commander_core_loop(sh: &Shared, cc: &CommanderCore, zones: &[(u8, String)]) 
             }
             sh.telemetry(|t| {
                 t.liquid_temp = liquid;
-                t.emergency = emergency;
+                sh.update_cooling_override(t, critical_cpu, critical_liquid);
                 t.channels = fans
                     .iter()
                     .map(|&ch| {
@@ -1064,6 +1117,7 @@ fn handle_client(sh: Arc<Shared>, stream: UnixStream) {
         let response = match serde_json::from_str::<Request>(&line) {
             Err(e) => Response::Error(format!("bad request: {e}")),
             Ok(Request::Telemetry) => Response::Telemetry(Box::new(sh.telemetry_snapshot())),
+            Ok(Request::CoolingHistory) => Response::CoolingHistory(sh.cooling_history()),
             Ok(Request::GetConfig) => Response::Config(Box::new(sh.config())),
             Ok(Request::SetConfig(cfg)) => {
                 sh.set_config(*cfg);
@@ -1206,6 +1260,7 @@ pub fn run() -> Result<()> {
         config: RwLock::new(config),
         rev: AtomicU64::new(0),
         telemetry: Mutex::new(Telemetry::default()),
+        cooling_history: Mutex::default(),
         stop,
         rescan: AtomicBool::new(false),
         nexus_screen: Mutex::new(nexus_screen),
@@ -1221,9 +1276,15 @@ pub fn run() -> Result<()> {
         let sh = sh.clone();
         thread::spawn(move || {
             let mut reader = SensorReader::new();
+            let mut next_history = Instant::now();
             while !sh.stopping() {
                 let s = reader.read();
                 sh.telemetry(|t| t.system = s);
+                let now = Instant::now();
+                if now >= next_history {
+                    sh.sample_cooling();
+                    next_history = now + Duration::from_millis(COOLING_SAMPLE_MS);
+                }
                 nap(&sh, Duration::from_secs(1));
             }
         })
@@ -1333,17 +1394,17 @@ pub fn run() -> Result<()> {
 }
 
 #[cfg(test)]
-mod ambilight_tests {
+mod tests {
     use super::*;
     use opencue_core::ambilight::{CaptureState, HEIGHT, ScreenFrame, WIDTH};
     use opencue_core::config::Effect;
 
-    #[test]
-    fn preview_only_transfers_changed_frames_and_telemetry_omits_pixels() {
-        let sh = Shared {
+    fn shared() -> Shared {
+        Shared {
             config: RwLock::new(Config::default()),
             rev: AtomicU64::new(0),
             telemetry: Mutex::new(Telemetry::default()),
+            cooling_history: Mutex::default(),
             stop: Arc::new(AtomicBool::new(false)),
             rescan: AtomicBool::new(false),
             nexus_screen: Mutex::new(Screen::default()),
@@ -1351,7 +1412,63 @@ mod ambilight_tests {
             discord: mpsc::channel().0,
             ambilight: mpsc::channel().0,
             epoch: Instant::now(),
-        };
+        }
+    }
+
+    #[test]
+    fn cooling_history_returns_recent_readings_with_missing_sensors_intact() {
+        let sh = shared();
+        sh.cooling_history.lock().unwrap().push_sample(CoolingSample {
+            at_ms: unix_ms() - opencue_core::telemetry::COOLING_HISTORY_MS - 1000,
+            ..Default::default()
+        });
+        sh.telemetry(|t| {
+            t.system.cpu_temp = Some(54.0);
+            t.system.cpu_load = Some(42.0);
+            t.channels.insert("fan1".into(), ChannelState { rpm: Some(900), ..Default::default() });
+            t.channels.insert("fan2".into(), ChannelState::default());
+        });
+        sh.sample_cooling();
+        let history = sh.cooling_history();
+        assert_eq!(history.samples.len(), 1);
+        let sample = &history.samples[0];
+        assert_eq!(sample.cpu_temp, Some(54.0));
+        assert_eq!(sample.cpu_load, Some(42.0));
+        assert_eq!(sample.gpu_load, None);
+        assert_eq!(sample.liquid_temp, None);
+        assert_eq!(sample.rpm.get("fan1"), Some(&900));
+        assert_eq!(sample.rpm.get("fan2"), None);
+    }
+
+    #[test]
+    fn cooling_markers_are_recorded_only_when_state_changes() {
+        let sh = shared();
+        let mut cfg = sh.config();
+        let previous = cfg.active_profile.clone();
+        cfg.profiles.insert("Quiet".into(), Profile::default());
+        cfg.active_profile = "Quiet".into();
+        sh.apply_config(cfg.clone());
+        sh.apply_config(cfg);
+        sh.telemetry(|t| {
+            sh.update_cooling_override(t, Some(98.0), None);
+            sh.update_cooling_override(t, Some(99.0), None);
+            sh.update_cooling_override(t, None, None);
+            sh.update_cooling_override(t, None, None);
+        });
+        let kinds: Vec<_> = sh.cooling_history().events.into_iter().map(|event| event.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                CoolingEventKind::ActiveProfileChanged { from: previous, to: "Quiet".into() },
+                CoolingEventKind::FullSpeedStarted { cpu_temp: Some(98.0), liquid_temp: None },
+                CoolingEventKind::FullSpeedEnded,
+            ]
+        );
+    }
+
+    #[test]
+    fn preview_only_transfers_changed_frames_and_telemetry_omits_pixels() {
+        let sh = shared();
         let frame = ScreenFrame { pixels: vec![[80, 20, 200]; WIDTH * HEIGHT] };
         sh.set_ambilight_frame(frame.clone());
         let state = sh.ambilight_preview(0).unwrap();

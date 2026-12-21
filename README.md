@@ -9,6 +9,11 @@ the Elite LCD pump screen (including GIFs) and iCUE NEXUS touch shortcuts.
 
 - **Cooling**: Quiet / Balanced / Performance / Max / Fixed / Custom curves per fan and pump, following
   liquid, CPU or GPU temperature, with a draggable curve editor. Fans ramp up fast and down slowly.
+  The **History** tab shows the last 30 minutes of temperatures, CPU and GPU load, and RPM for the
+  selected fan or pump. Readings are sampled every two seconds and kept in memory. Choose a sensor
+  and time range, see the minimum and maximum, or hover a chart to compare readings at the same time.
+  Hover an event marker to see an active profile change or when a critical-temperature override
+  started or ended.
 - **Lighting**: 13 effects (static, gradient, breathing, colour shift, rainbow, rainbow wave, colour wave,
   spinner, marquee, twinkle, temperature-reactive, Ambilight and off) synced across devices or set per zone.
   **Ambilight** follows your monitor's colours, with draggable device positions and adjustable sampling areas.

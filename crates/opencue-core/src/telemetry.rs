@@ -1,11 +1,99 @@
 //! Live state shared by the daemon with the GUI and CLI.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
 use crate::devices::Kind;
 use crate::sensors::SystemSensors;
+
+pub const COOLING_HISTORY_MS: u64 = 30 * 60 * 1000;
+pub const COOLING_SAMPLE_MS: u64 = 2000;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CoolingHistory {
+    /// Daemon time when this snapshot was taken, in Unix milliseconds.
+    pub now_ms: u64,
+    pub samples: Vec<CoolingSample>,
+    #[serde(default)]
+    pub events: Vec<CoolingEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoolingEvent {
+    pub at_ms: u64,
+    pub kind: CoolingEventKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoolingEventKind {
+    ActiveProfileChanged { from: String, to: String },
+    FullSpeedStarted { cpu_temp: Option<f32>, liquid_temp: Option<f32> },
+    FullSpeedEnded,
+}
+
+#[derive(Default)]
+pub struct CoolingHistoryBuffer {
+    samples: VecDeque<CoolingSample>,
+    events: VecDeque<CoolingEvent>,
+    last_ms: u64,
+}
+
+impl CoolingHistoryBuffer {
+    fn advance(&mut self, now_ms: u64) {
+        if now_ms < self.last_ms {
+            self.samples.clear();
+            self.events.clear();
+        }
+        self.last_ms = now_ms;
+        let oldest = now_ms.saturating_sub(COOLING_HISTORY_MS);
+        while self.samples.front().is_some_and(|s| s.at_ms < oldest) {
+            self.samples.pop_front();
+        }
+        while self.events.front().is_some_and(|e| e.at_ms < oldest) {
+            self.events.pop_front();
+        }
+    }
+
+    pub fn push_sample(&mut self, sample: CoolingSample) {
+        self.advance(sample.at_ms);
+        self.samples.push_back(sample);
+        // Keep memory bounded even if the clock stops advancing.
+        if self.samples.len() > (COOLING_HISTORY_MS / COOLING_SAMPLE_MS + 1) as usize {
+            self.samples.pop_front();
+        }
+    }
+
+    pub fn push_event(&mut self, event: CoolingEvent) {
+        self.advance(event.at_ms);
+        self.events.push_back(event);
+        if self.events.len() > 2048 {
+            self.events.pop_front();
+        }
+    }
+
+    pub fn snapshot(&mut self, now_ms: u64) -> CoolingHistory {
+        self.advance(now_ms);
+        CoolingHistory {
+            now_ms,
+            samples: self.samples.iter().cloned().collect(),
+            events: self.events.iter().cloned().collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CoolingSample {
+    pub at_ms: u64,
+    pub liquid_temp: Option<f32>,
+    pub cpu_temp: Option<f32>,
+    pub gpu_temp: Option<f32>,
+    pub cpu_load: Option<f32>,
+    pub gpu_load: Option<f32>,
+    /// Channel IDs match `Telemetry::channels`.
+    pub rpm: BTreeMap<String, u16>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChannelState {
