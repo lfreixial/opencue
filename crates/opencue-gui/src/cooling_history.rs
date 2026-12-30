@@ -39,7 +39,7 @@ fn temperature(value: Option<f32>, fahrenheit: bool) -> Option<f32> {
 
 fn event_position(event: &CoolingEvent, now: u64, window: u64) -> Option<f32> {
     let age = now.checked_sub(event.at_ms)?;
-    (age <= window).then(|| 1.0 - age as f32 / window as f32)
+    (age <= window).then_some(1.0 - age as f32 / window as f32)
 }
 
 fn event_color(kind: &CoolingEventKind) -> Color {

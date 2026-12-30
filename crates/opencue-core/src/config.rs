@@ -677,45 +677,6 @@ impl NexusConfig {
     }
 }
 
-#[cfg(test)]
-mod nexus_config_tests {
-    use super::*;
-
-    #[test]
-    fn visibility_defaults_to_shown_and_survives_saving() {
-        let mut config: NexusConfig =
-            serde_json::from_str(r#"{"mode":"clock","pages":[{"name":"My page","buttons":[]}]}"#).unwrap();
-        config.normalize();
-        let clock = NexusScreen::BuiltIn(NexusMode::Clock);
-        assert!(config.is_visible(clock));
-        assert!(config.is_visible(NexusScreen::Custom(0)));
-
-        config.set_visible(clock, false);
-        config.set_visible(NexusScreen::Custom(0), false);
-        let restored: NexusConfig = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
-        assert!(!restored.is_visible(clock));
-        assert!(!restored.is_visible(NexusScreen::Custom(0)));
-        assert!(restored.is_visible(NexusScreen::BuiltIn(NexusMode::Media)));
-    }
-
-    #[test]
-    fn migrates_media_and_apps_to_pages_of_one_screen_and_keeps_other_screens() {
-        let mut config: NexusConfig = serde_json::from_str(
-            r#"{"pages":[{"name":"Media","buttons":[{"label":"Keep me"}]},{"name":"Apps"},{"name":"Work","hidden":true}]}"#,
-        )
-        .unwrap();
-        config.normalize();
-        assert_eq!(config.button_screens.len(), 2);
-        assert_eq!(config.button_screens[0].name, "Media");
-        assert_eq!(config.page(0, 0).unwrap().buttons[0].label, "Keep me");
-        assert_eq!(config.page(0, 1).unwrap().name, "Apps");
-        assert_eq!(config.button_screens[1].name, "Work");
-        assert!(!config.is_visible(NexusScreen::Custom(1)));
-        let restored: NexusConfig = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
-        assert_eq!(restored, config);
-    }
-}
-
 fn button(label: &str, action: Action) -> NexusButton {
     NexusButton { label: label.into(), action, ..Default::default() }
 }
@@ -890,4 +851,43 @@ pub fn parse_color(s: &str) -> [u8; 3] {
 
 pub fn format_color(c: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+}
+
+#[cfg(test)]
+mod nexus_config_tests {
+    use super::*;
+
+    #[test]
+    fn visibility_defaults_to_shown_and_survives_saving() {
+        let mut config: NexusConfig =
+            serde_json::from_str(r#"{"mode":"clock","pages":[{"name":"My page","buttons":[]}]}"#).unwrap();
+        config.normalize();
+        let clock = NexusScreen::BuiltIn(NexusMode::Clock);
+        assert!(config.is_visible(clock));
+        assert!(config.is_visible(NexusScreen::Custom(0)));
+
+        config.set_visible(clock, false);
+        config.set_visible(NexusScreen::Custom(0), false);
+        let restored: NexusConfig = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert!(!restored.is_visible(clock));
+        assert!(!restored.is_visible(NexusScreen::Custom(0)));
+        assert!(restored.is_visible(NexusScreen::BuiltIn(NexusMode::Media)));
+    }
+
+    #[test]
+    fn migrates_media_and_apps_to_pages_of_one_screen_and_keeps_other_screens() {
+        let mut config: NexusConfig = serde_json::from_str(
+            r#"{"pages":[{"name":"Media","buttons":[{"label":"Keep me"}]},{"name":"Apps"},{"name":"Work","hidden":true}]}"#,
+        )
+        .unwrap();
+        config.normalize();
+        assert_eq!(config.button_screens.len(), 2);
+        assert_eq!(config.button_screens[0].name, "Media");
+        assert_eq!(config.page(0, 0).unwrap().buttons[0].label, "Keep me");
+        assert_eq!(config.page(0, 1).unwrap().name, "Apps");
+        assert_eq!(config.button_screens[1].name, "Work");
+        assert!(!config.is_visible(NexusScreen::Custom(1)));
+        let restored: NexusConfig = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(restored, config);
+    }
 }
