@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -366,19 +366,22 @@ fn as_f64(v: &Value) -> Option<f64> {
 #[derive(Default)]
 struct Art {
     source: String,
-    path: Arc<Mutex<Option<String>>>,
+    current: Arc<Mutex<Cover>>,
+}
+
+#[derive(Default)]
+struct Cover {
+    request: u64,
+    path: Option<String>,
 }
 
 impl Art {
     fn local_path(&mut self, art_url: &str, media_url: &str) -> Option<String> {
         let source = art_source(art_url, media_url);
         if source != self.source {
-            self.source = source.clone();
-            self.path = Arc::new(Mutex::new(None));
-            if let Some(file) = source.strip_prefix("file://") {
-                *self.path.lock().unwrap() = Some(file.to_string());
-            } else if source.starts_with("https://") || source.starts_with("http://") {
-                self.fetch_in_background(source, |url, out| {
+            let request = self.select(&source);
+            if source.starts_with("https://") || source.starts_with("http://") {
+                self.fetch_in_background(request, source, |url, out| {
                     run(Command::new("curl")
                         .args(["-sfL", "--proto", "=http,https", "--proto-redir", "=http,https"])
                         .args(["--max-time", "10", "--max-filesize", "10000000", "-o"])
@@ -386,21 +389,31 @@ impl Art {
                         .arg(url))
                 });
             } else if source.starts_with("thumbnail:") {
-                self.fetch_in_background(source, |source, out| {
+                self.fetch_in_background(request, source, |source, out| {
                     let video = source.strip_prefix("thumbnail:").unwrap();
                     // A few seconds in skips black intros; short clips fall back to the start.
                     thumbnail(video, out, Some("5")).or_else(|_| thumbnail(video, out, None))
                 });
             }
         }
-        self.path.lock().unwrap().clone()
+        self.current.lock().unwrap().path.clone()
     }
 
-    fn fetch_in_background(&self, source: String, make: fn(&str, &Path) -> Result<()>) {
-        let slot = self.path.clone();
-        thread::spawn(move || match cached(&source, make) {
-            Ok(path) => *slot.lock().unwrap() = Some(path),
-            Err(e) => log::debug!("cover art {source}: {e:#}"),
+    fn select(&mut self, source: &str) -> u64 {
+        self.source = source.to_string();
+        let mut current = self.current.lock().unwrap();
+        current.request += 1;
+        current.path = source.strip_prefix("file://").map(String::from);
+        current.request
+    }
+
+    fn fetch_in_background(&self, request: u64, source: String, make: fn(&str, &Path) -> Result<()>) {
+        let current = self.current.clone();
+        thread::spawn(move || {
+            let dir = socket_path().with_file_name("opencue-art");
+            if let Err(e) = cached(&current, request, &dir, &source, make) {
+                log::debug!("cover art {source}: {e:#}");
+            }
         });
     }
 }
@@ -450,27 +463,55 @@ fn run(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
-/// Make the file for `source` once (into a temp file, then renamed) and keep only it in the cache.
-fn cached(source: &str, make: fn(&str, &Path) -> Result<()>) -> Result<String> {
-    let dir: PathBuf = socket_path().with_file_name("opencue-art");
-    std::fs::create_dir_all(&dir)?;
+/// Download outside the lock. Only the selected request may publish its file or remove older covers.
+fn cached(
+    current: &Mutex<Cover>,
+    request: u64,
+    dir: &Path,
+    source: &str,
+    mut make: impl FnMut(&str, &Path) -> Result<()>,
+) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     source.hash(&mut h);
     let path = dir.join(format!("{:016x}", h.finish()));
-    if !path.exists() {
-        let tmp = path.with_extension("part");
-        if let Err(e) = make(source, &tmp) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        std::fs::rename(&tmp, &path)?;
-        for entry in std::fs::read_dir(&dir)?.flatten() {
-            if entry.path() != path {
-                let _ = std::fs::remove_file(entry.path());
+    // A quick A -> B -> A can have two downloads for the very same source.
+    let tmp = path.with_extension(format!("{request}.part"));
+    for attempt in 0..2 {
+        {
+            let mut cover = current.lock().unwrap();
+            if cover.request != request {
+                return Ok(());
+            }
+            if path.is_file() {
+                cover.path = Some(path.to_string_lossy().into_owned());
+                return Ok(());
             }
         }
+
+        let result = make(source, &tmp);
+        let mut cover = current.lock().unwrap();
+        if cover.request != request {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(());
+        }
+        if let Err(e) = result.and_then(|_| std::fs::rename(&tmp, &path).map_err(Into::into)) {
+            let _ = std::fs::remove_file(&tmp);
+            if attempt == 0 {
+                continue;
+            }
+            return Err(e);
+        }
+        cover.path = Some(path.to_string_lossy().into_owned());
+        for entry in std::fs::read_dir(dir)?.flatten() {
+            let old = entry.path();
+            if old != path && old.extension().is_none() {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        break;
     }
-    Ok(path.to_string_lossy().into_owned())
+    Ok(())
 }
 
 fn percent_decode(s: &str) -> String {
@@ -494,6 +535,147 @@ fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cover_dir(name: &str) -> Result<std::path::PathBuf> {
+        let dir = std::env::temp_dir().join(format!("opencue-{name}-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn an_older_fetch_finishing_mid_download_leaves_the_current_cover_alone() -> Result<()> {
+        let dir = cover_dir("overlap")?;
+        let mut art = Art::default();
+        let current = art.current.clone();
+        let first = art.select("first");
+        let song = "https://example.org/next";
+
+        // Pause the first download until the second has written its partial file.
+        thread::scope(|scope| -> Result<()> {
+            let (ready, started) = std::sync::mpsc::channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            let folder = &dir;
+            let worker = scope.spawn(move || {
+                cached(&current, first, folder, "first", |_, tmp| {
+                    std::fs::write(tmp, b"old")?;
+                    ready.send(())?;
+                    wait.recv_timeout(Duration::from_secs(5))?;
+                    Ok(())
+                })
+            });
+            started.recv_timeout(Duration::from_secs(5))?;
+            let next = art.select(song);
+            let mut worker = Some(worker);
+            cached(&art.current, next, &dir, song, |_, tmp| {
+                std::fs::write(tmp, b"next")?;
+                resume.send(())?;
+                worker.take().unwrap().join().unwrap()?;
+                assert!(tmp.exists());
+                assert!(art.current.lock().unwrap().path.is_none());
+                Ok(())
+            })
+        })?;
+        let path = art.local_path(song, "").unwrap();
+        assert_eq!(std::fs::read(path)?, b"next");
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_latest_cover_is_published_after_quick_skips() -> Result<()> {
+        let dir = cover_dir("skip")?;
+        let mut art = Art::default();
+        let current = art.current.clone();
+        let song = "https://example.org/a";
+        let first = art.select(song);
+        // Finish a second fetch of A inside the first one. They have the same final
+        // path but the first one must neither lose its temp file nor replace the new art.
+        cached(&current, first, &dir, song, |_, old| {
+            std::fs::write(old, b"old")?;
+            art.select("https://example.org/b");
+            let last = art.select(song);
+            cached(&current, last, &dir, song, |_, new| {
+                assert_ne!(old, new);
+                std::fs::write(new, b"new")?;
+                Ok(())
+            })?;
+            assert!(old.exists());
+            Ok(())
+        })?;
+        let path = art.local_path(song, "").unwrap();
+        assert_eq!(std::fs::read(&path)?, b"new");
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_skipped_cover_cannot_remove_another_download_or_retry() -> Result<()> {
+        let dir = cover_dir("slow")?;
+        let mut art = Art::default();
+        let current = art.current.clone();
+        let first = art.select("first");
+        let other = dir.join("next.part");
+        let mut attempts = 0;
+        cached(&current, first, &dir, "first", |_, tmp| {
+            attempts += 1;
+            std::fs::write(tmp, b"incomplete")?;
+            art.local_path("file:///music/art.jpg", "");
+            std::fs::write(&other, b"next")?;
+            bail!("skipped")
+        })?;
+        assert_eq!(attempts, 1);
+        assert_eq!(art.local_path("file:///music/art.jpg", "").as_deref(), Some("/music/art.jpg"));
+        assert_eq!(std::fs::read(&other)?, b"next");
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_download_retries_once_and_reuses_the_finished_file() -> Result<()> {
+        let dir = cover_dir("retry")?;
+        let mut art = Art::default();
+        let request = art.select("track");
+        let mut attempts = 0;
+        cached(&art.current, request, &dir, "track", |_, tmp| {
+            attempts += 1;
+            assert!(!tmp.exists());
+            if attempts == 1 {
+                std::fs::write(tmp, b"incomplete")?;
+                bail!("interrupted");
+            }
+            std::fs::write(tmp, b"ok")?;
+            Ok(())
+        })?;
+        assert_eq!(attempts, 2);
+        let again = art.select("track");
+        cached(&art.current, again, &dir, "track", |_, _| panic!("already cached"))?;
+        let path = art.current.lock().unwrap().path.clone().unwrap();
+        assert_eq!(std::fs::read(path)?, b"ok");
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_permanent_failure_stops_after_one_retry_and_removes_the_partial_file() -> Result<()> {
+        let dir = cover_dir("failure")?;
+        let mut art = Art::default();
+        let request = art.select("track");
+        let mut attempts = 0;
+        let result = cached(&art.current, request, &dir, "track", |_, tmp| {
+            attempts += 1;
+            std::fs::write(tmp, b"partial")?;
+            bail!("failed");
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 2);
+        assert!(art.current.lock().unwrap().path.is_none());
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn decodes_file_urls() {
